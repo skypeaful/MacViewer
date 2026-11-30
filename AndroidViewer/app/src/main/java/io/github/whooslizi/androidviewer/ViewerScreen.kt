@@ -14,6 +14,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -28,6 +30,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
@@ -36,9 +39,13 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import kotlin.math.roundToInt
 
 @Composable
@@ -69,22 +76,37 @@ fun ViewerScreen(session: RemoteSession) {
     Column(Modifier.fillMaxSize().background(Color.Black).safeDrawingPadding().imePadding()) {
         Row(
             Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface).padding(start = 12.dp),
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
                 if (session.viewOnly) stringResource(R.string.view_only) else session.status,
                 Modifier.weight(1f), maxLines = 1, style = MaterialTheme.typography.bodyMedium,
             )
-            TextButton(onClick = {
-                trackpad = !trackpad
-                if (trackpad) panMode = false
-            }) { Text(if (trackpad) "Chuột ✓" else "Chuột") }
-            TextButton(onClick = {
-                panMode = !panMode
-                if (panMode) trackpad = false
-            }) { Text(if (panMode) "Di chuyển ✓" else "Di chuyển") }
-            TextButton(onClick = { keyboard = !keyboard }) { Text(stringResource(if (keyboard) R.string.hide_keys else R.string.keyboard)) }
+            ToolbarSymbolButton(
+                symbol = "🖱️",
+                description = "Chế độ chuột",
+                active = trackpad,
+                onClick = {
+                    trackpad = !trackpad
+                    if (trackpad) panMode = false
+                },
+            )
+            ToolbarSymbolButton(
+                symbol = "🖐🏼",
+                description = "Chế độ di chuyển",
+                active = panMode,
+                onClick = {
+                    panMode = !panMode
+                    if (panMode) trackpad = false
+                },
+            )
+            ToolbarSymbolButton(
+                symbol = "⌨️",
+                description = stringResource(if (keyboard) R.string.hide_keys else R.string.keyboard),
+                active = keyboard,
+                onClick = { keyboard = !keyboard },
+            )
             TextButton(onClick = { zoom = 1f; pan = Offset.Zero }) { Text(stringResource(R.string.fit)) }
             TextButton(onClick = { session.disconnect() }) { Text(stringResource(R.string.disconnect)) }
             SessionMenu(
@@ -148,4 +170,22 @@ fun ViewerScreen(session: RemoteSession) {
         if (keyboard) KeyboardBar(session)
     }
     FileOfferDialog(session)
+}
+
+@Composable
+private fun ToolbarSymbolButton(
+    symbol: String,
+    description: String,
+    active: Boolean,
+    onClick: () -> Unit,
+) {
+    IconButton(
+        onClick = onClick,
+        modifier = Modifier
+            .clip(CircleShape)
+            .background(if (active) MaterialTheme.colorScheme.primaryContainer else Color.Transparent)
+            .semantics { contentDescription = description },
+    ) {
+        Text(symbol, Modifier.clearAndSetSemantics {}, fontSize = 20.sp)
+    }
 }
