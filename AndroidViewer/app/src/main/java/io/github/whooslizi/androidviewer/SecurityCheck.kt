@@ -6,6 +6,7 @@ import android.os.Handler
 import android.os.Looper
 import android.util.Base64
 import android.view.ViewGroup
+import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
@@ -172,6 +173,11 @@ private class SecurityCheckWebViewHost(
     }
 
     init {
+        val cookieManager = CookieManager.getInstance()
+        cookieManager.setAcceptCookie(true)
+        cookieManager.setAcceptThirdPartyCookies(webView, true)
+
+        webView.clearCache(true)
         webView.layoutParams = ViewGroup.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.MATCH_PARENT,
@@ -179,15 +185,19 @@ private class SecurityCheckWebViewHost(
         webView.settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
+            loadsImagesAutomatically = true
+            blockNetworkImage = false
+            cacheMode = WebSettings.LOAD_NO_CACHE
             allowFileAccess = false
             allowContentAccess = false
-            javaScriptCanOpenWindowsAutomatically = false
+            javaScriptCanOpenWindowsAutomatically = true
             setSupportMultipleWindows(false)
-            mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
-            useWideViewPort = false
-            loadWithOverviewMode = false
+            mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+            useWideViewPort = true
+            loadWithOverviewMode = true
             builtInZoomControls = true
             displayZoomControls = false
+            userAgentString = userAgentString.replace("; wv", "")
         }
         webView.addJavascriptInterface(CaptchaBridge { answer ->
             handler.post {
@@ -219,6 +229,7 @@ private class SecurityCheckWebViewHost(
                     isLoading = false
                     onLoading(false)
                     onError("")
+                    CookieManager.getInstance().flush()
                     view.evaluateJavascript(FIX_LAYOUT_JS, null)
                 }
             }
@@ -241,6 +252,7 @@ private class SecurityCheckWebViewHost(
         isLoading = true
         onError("")
         onLoading(true)
+        webView.clearCache(true)
         webView.reload()
     }
 
