@@ -26,6 +26,7 @@ private const val DOUBLE_TAP_SLOP = 3
  * a double-click), long press = right click, one-finger drag = left drag.
  * Two fingers pinch-zoom and pan; when not zoomed they scroll the wheel.
  * In [trackpad] mode one finger moves the pointer instead (see [trackpadGesture]).
+ * In [panMode] one-finger drag pans the viewport instead of dragging the remote mouse.
  */
 suspend fun PointerInputScope.remoteTouchGestures(
     session: RemoteSession,
@@ -33,6 +34,7 @@ suspend fun PointerInputScope.remoteTouchGestures(
     onPinch: (factor: Float, centroid: Offset, move: Offset) -> Unit,
     isZoomed: () -> Boolean,
     trackpad: () -> Boolean,
+    panMode: () -> Boolean = { false },
 ) {
     var lastTap = 0L
     var lastTapTouch = Offset.Zero
@@ -67,16 +69,25 @@ suspend fun PointerInputScope.remoteTouchGestures(
                 while (awaitPointerEvent().changes.any { it.pressed }) Unit
             }
             Gesture.Drag -> {
-                var last = toCanvas(down.position)
-                session.button(0, true, last.x, last.y)
-                while (true) {
-                    val c = awaitPointerEvent().changes.firstOrNull { it.id == down.id }
-                    if (c == null || !c.pressed) break
-                    last = toCanvas(c.position)
-                    session.pointer(last.x, last.y)
-                    c.consume()
+                if (panMode()) {
+                    while (true) {
+                        val c = awaitPointerEvent().changes.firstOrNull { it.id == down.id }
+                        if (c == null || !c.pressed) break
+                        onPinch(1f, c.position, c.position - c.previousPosition)
+                        c.consume()
+                    }
+                } else {
+                    var last = toCanvas(down.position)
+                    session.button(0, true, last.x, last.y)
+                    while (true) {
+                        val c = awaitPointerEvent().changes.firstOrNull { it.id == down.id }
+                        if (c == null || !c.pressed) break
+                        last = toCanvas(c.position)
+                        session.pointer(last.x, last.y)
+                        c.consume()
+                    }
+                    session.button(0, false, last.x, last.y)
                 }
-                session.button(0, false, last.x, last.y)
             }
             Gesture.TwoFingers -> twoFingers(session, onPinch, isZoomed)
         }
