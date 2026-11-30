@@ -120,6 +120,15 @@ fun SecurityCheckDialog(
             Column(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(context.getString(R.string.security_check_title), style = MaterialTheme.typography.titleLarge)
                 Text(context.getString(R.string.security_check_message), style = MaterialTheme.typography.bodyMedium)
+                Text(
+                    text = if (lang == "vi") {
+                        "Mẹo: Nếu nhập đúng vẫn báo sai do giới hạn IP, hãy tắt Wi-Fi và chuyển sang 4G/5G rồi thử kết nối lại."
+                    } else {
+                        "Tip: If valid codes keep failing due to IP rate limits, switch between Wi-Fi and mobile data and reconnect."
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
                 Box(Modifier.fillMaxWidth().weight(1f).heightIn(min = 280.dp)) {
                     AndroidView(factory = { host.webView }, modifier = Modifier.matchParentSize())
                     if (loading && pageError == null) {
@@ -177,6 +186,10 @@ private class SecurityCheckWebViewHost(
     }
 
     init {
+        val cookieManager = CookieManager.getInstance()
+        cookieManager.setAcceptCookie(true)
+        cookieManager.setAcceptThirdPartyCookies(webView, true)
+
         webView.layoutParams = ViewGroup.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.MATCH_PARENT,
@@ -248,20 +261,8 @@ private class SecurityCheckWebViewHost(
             }
         }
 
-        startFreshSessionAndLoad()
+        webView.loadUrl(pageUrl)
         handler.postDelayed(poll, 1000)
-    }
-
-    private fun startFreshSessionAndLoad() {
-        val cookieManager = CookieManager.getInstance()
-        cookieManager.setAcceptCookie(true)
-        cookieManager.setAcceptThirdPartyCookies(webView, true)
-        cookieManager.removeAllCookies {
-            if (destroyed) return@removeAllCookies
-            cookieManager.flush()
-            webView.clearCache(true)
-            webView.loadUrl(pageUrl)
-        }
     }
 
     private fun readPage() {
@@ -279,7 +280,8 @@ private class SecurityCheckWebViewHost(
         isLoading = true
         onError("")
         onLoading(true)
-        startFreshSessionAndLoad()
+        CookieManager.getInstance().flush()
+        webView.loadUrl(pageUrl)
     }
 
     fun destroy() {
