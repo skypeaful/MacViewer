@@ -1,5 +1,7 @@
 package io.github.whooslizi.androidviewer
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Bitmap
 import android.net.Uri
@@ -14,6 +16,7 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.Toast
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -120,15 +123,6 @@ fun SecurityCheckDialog(
             Column(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(context.getString(R.string.security_check_title), style = MaterialTheme.typography.titleLarge)
                 Text(context.getString(R.string.security_check_message), style = MaterialTheme.typography.bodyMedium)
-                Text(
-                    text = if (lang == "vi") {
-                        "Mẹo: Nếu nhập đúng vẫn báo sai do giới hạn IP, hãy tắt Wi-Fi và chuyển sang 4G/5G rồi thử kết nối lại."
-                    } else {
-                        "Tip: If valid codes keep failing due to IP rate limits, switch between Wi-Fi and mobile data and reconnect."
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
                 Box(Modifier.fillMaxWidth().weight(1f).heightIn(min = 280.dp)) {
                     AndroidView(factory = { host.webView }, modifier = Modifier.matchParentSize())
                     if (loading && pageError == null) {
@@ -152,6 +146,9 @@ fun SecurityCheckDialog(
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     TextButton(onClick = host::reload) {
                         Text(context.getString(R.string.security_check_reload))
+                    }
+                    TextButton(onClick = { host.copyDebugInfo(context) }) {
+                        Text("Debug")
                     }
                     Spacer(Modifier.weight(1f))
                     TextButton(onClick = onDismiss) {
@@ -202,13 +199,14 @@ private class SecurityCheckWebViewHost(
             cacheMode = WebSettings.LOAD_DEFAULT
             allowFileAccess = false
             allowContentAccess = false
-            javaScriptCanOpenWindowsAutomatically = false
+            javaScriptCanOpenWindowsAutomatically = true
             setSupportMultipleWindows(false)
-            mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+            mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
             useWideViewPort = true
             loadWithOverviewMode = true
             builtInZoomControls = true
             displayZoomControls = false
+            userAgentString = userAgentString.replace("; wv", "")
         }
         webView.addJavascriptInterface(CaptchaBridge { name, secondArg ->
             handler.post {
@@ -222,9 +220,10 @@ private class SecurityCheckWebViewHost(
 
         webView.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
-                if (!request.isForMainFrame && request.url.scheme.equals("https", true)) return false
+                // Allow all subframes/iframes like macOS WKWebView; only guard main frame host.
+                if (!request.isForMainFrame) return false
                 if (isTrusted(request.url)) return false
-                if (request.isForMainFrame) onError(errorText)
+                onError(errorText)
                 return true
             }
 
@@ -263,6 +262,27 @@ private class SecurityCheckWebViewHost(
 
         webView.loadUrl(pageUrl)
         handler.postDelayed(poll, 1000)
+    }
+
+    fun copyDebugInfo(context: Context) {
+        val currentUrl = webView.url.orEmpty()
+        val nativeCookie = CookieManager.getInstance().getCookie(currentUrl).orEmpty()
+        webView.evaluateJavascript(DEBUG_DUMP_JS) { raw ->
+            val domInfo = runCatching { JSONTokener(raw ?: "\"\"").nextValue() as? String }.getOrNull().orEmpty()
+            val report = buildString {
+                appendLine("=== PAGE URL ===")
+                appendLine(pageUrl)
+                appendLine("=== CURRENT URL ===")
+                appendLine(currentUrl)
+                appendLine("=== NATIVE COOKIE ===")
+                appendLine(nativeCookie)
+                appendLine("=== DOM INFO ===")
+                appendLine(domInfo)
+            }
+            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            clipboard.setPrimaryClip(ClipData.newPlainText("captcha-debug", report))
+            Toast.makeText(context, "Đã copy Debug vào Clipboard", Toast.LENGTH_SHORT).show()
+        }
     }
 
     private fun readPage() {
@@ -306,7 +326,8 @@ private class SecurityCheckWebViewHost(
 
     private fun isTrusted(uri: Uri): Boolean {
         val host = uri.host?.lowercase(Locale.ROOT) ?: return false
-        return uri.scheme.equals("https", true) && (host == "ultraviewer.net" || host.endsWith(".ultraviewer.net"))
+        return (uri.scheme.equals("https", true) || uri.scheme.equals("http", true)) &&
+            (host == "ultraviewer.net" || host.endsWith(".ultraviewer.net"))
     }
 
     private class CaptchaBridge(private val deliver: (String, String) -> Unit) {
@@ -367,6 +388,21 @@ private class SecurityCheckWebViewHost(
                     } catch (e) {}
                 }
                 return '';
+            })();
+        """.trimIndent()
+
+        val DEBUG_DUMP_JS = """
+            (function () {
+                var imgs = Array.prototype.map.call(document.querySelectorAll('img'), function (i) { return i.src; });
+                var frames = Array.prototype.map.call(document.querySelectorAll('iframe'), function (f) { return f.src; });
+                var forms = Array.prototype.map.call(document.querySelectorAll('form'), function (f) { return f.outerHTML; });
+                return JSON.stringify({
+                    docCookie: document.cookie,
+                    imgs: imgs,
+                    frames: frames,
+                    bodySnippet: document.body ? document.body.innerHTML.substring(0, 3000) : '',
+                    formsCount: forms.length
+                }, null, 2);
             })();
         """.trimIndent()
 
