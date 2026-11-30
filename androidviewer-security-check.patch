@@ -1,0 +1,591 @@
+diff --git a/LinuxViewer/src/messages.rs b/LinuxViewer/src/messages.rs
+index d9908d8e..00000000 100644
+--- a/LinuxViewer/src/messages.rs
++++ b/LinuxViewer/src/messages.rs
+@@ -18,4 +18,6 @@ pub struct Registration {
+     pub user_name: String,         // ASCII, or base64 of UTF-8
+     /// Field 13: MD5(32 spaces + master password), hosts only; usually empty.
+     pub custom_password: String,
++    /// Field 27: token returned by UltraViewer's interactive security check.
++    pub captcha_token: String,
+ }
+@@ -29,6 +31,6 @@ impl Registration {
+             &self.computer_name_b64, CLIENT_VERSION, &self.mac_address, "", &self.operating_system,
+             "0", "", &self.custom_password, "0", "", &self.user_name, "0", "0", "0", "0", "0",
+-            "0", "0", "0", "", "", "",
++            "0", "0", "0", "", "", &self.captcha_token,
+         ])
+     }
+ }
+@@ -202,5 +204,6 @@ pub(crate) mod tests {
+             device_identity: "A".repeat(32), password: "12345678".into(), local_address: "192.0.2.10".into(),
+             computer_name_b64: "aG9zdA==".into(), mac_address: "001122334455".into(),
+-            operating_system: "0|6|0|8|0|0".into(), user_name: "me".into(), custom_password: String::new(),
++            operating_system: "0|6|0|8|0|0".into(), user_name: "me".into(), custom_password: String::new(),
++            captcha_token: String::new(),
+         }
+     }
+@@ -212,7 +215,10 @@ pub(crate) mod tests {
+     #[test]
+     fn messages_have_swift_field_layout() {
+-        let text = sample_registration().text().unwrap();
++        let mut registration = sample_registration();
++        registration.captcha_token = "captcha-result".into();
++        let text = registration.text().unwrap();
+         assert_eq!(text.split(':').count(), 28);
++        assert_eq!(text.split(':').nth(27), Some("captcha-result"));
+         assert!(text.starts_with(&format!("3:{}:12345678:0:192.0.2.10:0:aG9zdA==:6.6.133:001122334455::", "A".repeat(32))));
+ 
+         let lookup = lookup_text("123456789", "pw", "111", "12345678", 42, 420).unwrap();
+diff --git a/LinuxViewer/src/profile.rs b/LinuxViewer/src/profile.rs
+index 0e5b6d7b..00000000 100644
+--- a/LinuxViewer/src/profile.rs
++++ b/LinuxViewer/src/profile.rs
+@@ -105,5 +105,6 @@ impl Profile {
+             operating_system: operating_system_wire_value(&kernel_release()),
+             user_name: user_name_wire_value(&user_name()),
+             custom_password: master_proof.unwrap_or_default(),
++            captcha_token: String::new(),
+         };
+         registration.text()?;
+diff --git a/LinuxViewer/src/command.rs b/LinuxViewer/src/command.rs
+index 2ecbf802..00000000 100644
+--- a/LinuxViewer/src/command.rs
++++ b/LinuxViewer/src/command.rs
+@@ -7,3 +7,6 @@
+ use crate::wire::{command_keepalive_envelope, decode_envelope, system_envelope, CommandCipher, Envelope, Result};
++use base64::engine::general_purpose::URL_SAFE_NO_PAD;
++use base64::Engine;
++use std::fmt;
+ use std::thread;
+ use std::time::{Duration, Instant};
+@@ -15,8 +18,41 @@ pub const COMMAND_HOST: &str = "functions3.ultraviewer.net";
+ pub const COMMAND_PORT: u16 = 443;
+ /// Deadline for the `3:` and `8:` replies (Swift armDeadline).
+ pub const REPLY_TIMEOUT: Duration = Duration::from_secs(20);
+-/// Command 60 answers the registration with a security check (the Windows
+-/// client's CAPTCHA) that LinuxViewer cannot show yet.
+-pub const VERIFICATION_REQUIRED: &str = "UltraViewer is asking this computer for a security check that LinuxViewer cannot show yet. This can happen after many connections in a short time. Wait a while and try again.";
++/// Human-readable description of command 60. The Android adapter also reads
++/// the structured marker appended by `VerificationRequired::fmt`.
++pub const VERIFICATION_REQUIRED: &str = "UltraViewer is asking for a security check. Complete it to continue.";
++pub const VERIFICATION_MARKER: &str = "UV_SECURITY_CHECK:";
++
++/// The challenge fields from UltraViewer command 60. They are not a CAPTCHA
++/// answer; they are passed to UltraViewer's official verification page.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct VerificationRequired {
++    pub esc: String,
++    pub extra: String,
++}
++
++impl VerificationRequired {
++    fn from_command(payload: &[u8]) -> Option<Self> {
++        if payload != b"60" && !payload.starts_with(b"60:") {
++            return None;
++        }
++        let text = String::from_utf8_lossy(payload);
++        let mut fields = text.split(':');
++        let _ = fields.next();
++        Some(Self {
++            esc: fields.next().unwrap_or_default().to_string(),
++            extra: fields.next().unwrap_or_default().to_string(),
++        })
++    }
++}
++
++impl fmt::Display for VerificationRequired {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        write!(f, "{}\n{}{}:{}", VERIFICATION_REQUIRED, VERIFICATION_MARKER,
++               URL_SAFE_NO_PAD.encode(self.esc.as_bytes()), URL_SAFE_NO_PAD.encode(self.extra.as_bytes()))
++    }
++}
++
++impl std::error::Error for VerificationRequired {}
+ /// How long one ID server gets to answer the registration.
+ pub const SERVER_REPLY_TIMEOUT: Duration = Duration::from_secs(6);
+@@ -44,7 +75,7 @@ impl CommandConnection {
+             match Self::register_at(&addr.ip().to_string(), text.as_bytes()) {
+                 Ok(connection) => return Ok(connection),
+                 // Every server asks the same check; trying others does not help.
+-                Err(e) if e.to_string() == VERIFICATION_REQUIRED => return Err(e),
++                Err(e) if e.downcast_ref::<VerificationRequired>().is_some() => return Err(e),
+                 Err(e) => last = Some(e),
+             }
+         }
+@@ -63,8 +94,8 @@ impl CommandConnection {
+                 return Err("The UltraViewer ID servers did not answer. Try again in a moment.".into());
+             };
+-            if payload.starts_with(b"60:") {
++            if let Some(challenge) = VerificationRequired::from_command(&payload) {
+                 sender.shutdown();
+-                return Err(VERIFICATION_REQUIRED.into());
++                return Err(Box::new(challenge));
+             }
+             if payload.starts_with(b"3:") {
+                 let reply = messages::parse_registration_reply(&payload)?;
+@@ -207,8 +238,19 @@ mod tests {
+     fn utc_offsets() {
+         assert_eq!(parse_utc_offset("+0700"), Some(420));
+         assert_eq!(parse_utc_offset("-0330"), Some(-210));
+         assert_eq!(parse_utc_offset("0700"), None);
+     }
++
++    #[test]
++    fn parses_security_check_command_without_matching_other_commands() {
++        let challenge = VerificationRequired::from_command(b"60:Ab12:x9 z").unwrap();
++        assert_eq!(challenge.esc, "Ab12");
++        assert_eq!(challenge.extra, "x9 z");
++        assert!(VerificationRequired::from_command(b"60").is_some());
++        assert!(VerificationRequired::from_command(b"60:").is_some());
++        assert!(VerificationRequired::from_command(b"600:1").is_none());
++        assert!(VerificationRequired::from_command(b"3:443:123").is_none());
++    }
+ 
+     #[test]
+     fn encrypted_command_envelope() {
+diff --git a/AndroidViewer/core/src/lib.rs b/AndroidViewer/core/src/lib.rs
+index 3a1672b6..00000000 100644
+--- a/AndroidViewer/core/src/lib.rs
++++ b/AndroidViewer/core/src/lib.rs
+@@ -43,6 +43,6 @@ macro_rules! jni_fn {
+ static ENVIRONMENT: Once = Once::new();
+ 
+ // `name` is what the Windows side shows for this viewer (the phone model).
+-jni_fn!(connect(env: JNIEnv, _c: JClass, config_dir: JString, name: JString, id: JString, password: JString,
++jni_fn!(connect(env: JNIEnv, _c: JClass, config_dir: JString, name: JString, id: JString, password: JString, captcha_token: JString,
+                 width: jint, height: jint) -> jlong {
+     let mut env = env;
+@@ -52,7 +52,8 @@ jni_fn!(connect(env: JNIEnv, _c: JClass, config_dir: JString, name: JString, id:
+         std::env::set_var("LINUXVIEWER_NAME", name);
+     });
+-    let (id, password) = (string(&mut env, &id), string(&mut env, &password));
+-    let result = Profile::load_or_create().and_then(|profile| {
++    let (id, password, captcha_token) = (string(&mut env, &id), string(&mut env, &password), string(&mut env, &captcha_token));
++    let result = Profile::load_or_create().and_then(|mut profile| {
++        profile.registration.captcha_token = captcha_token;
+         let (tx, rx) = mpsc::channel();
+         let options = ConnectOptions { local_screen: Some((width as u32, height as u32)), ..Default::default() };
+         let session = client::connect_with(&profile, &id, &password, options, Box::new(move |e| { let _ = tx.send(e); }))?;
+diff --git a/AndroidViewer/app/src/main/java/io/github/whooslizi/androidviewer/Native.kt b/AndroidViewer/app/src/main/java/io/github/whooslizi/androidviewer/Native.kt
+index 302966a4..00000000 100644
+--- a/AndroidViewer/app/src/main/java/io/github/whooslizi/androidviewer/Native.kt
++++ b/AndroidViewer/app/src/main/java/io/github/whooslizi/androidviewer/Native.kt
+@@ -11,7 +11,7 @@ object Native {
+      * Starts connecting; throws IllegalStateException with a readable message on bad input.
+      * [name] is what the Windows side shows for this phone; [width]×[height] is its screen.
+      */
+-    external fun connect(configDir: String, name: String, id: String, password: String, width: Int, height: Int): Long
++    external fun connect(configDir: String, name: String, id: String, password: String, captchaToken: String, width: Int, height: Int): Long
+ 
+     /** Next event as tab-separated text (see [SessionEvent.parse]), or null after [timeoutMs]. */
+     external fun nextEvent(handle: Long, timeoutMs: Int): String?
+diff --git a/AndroidViewer/app/src/main/java/io/github/whooslizi/androidviewer/ViewerViewModel.kt b/AndroidViewer/app/src/main/java/io/github/whooslizi/androidviewer/ViewerViewModel.kt
+index 4363e88e..00000000 100644
+--- a/AndroidViewer/app/src/main/java/io/github/whooslizi/androidviewer/ViewerViewModel.kt
++++ b/AndroidViewer/app/src/main/java/io/github/whooslizi/androidviewer/ViewerViewModel.kt
+@@ -35,8 +35,36 @@ class ViewerViewModel(app: Application) : AndroidViewModel(app) {
+     var recents by mutableStateOf(credentials.recents)
+         private set
+ 
++    var securityChallenge by mutableStateOf<SecurityCheckChallenge?>(null)
++        private set
++    private data class PendingConnection(val id: String, val password: String, val remember: Boolean)
++    private var pendingConnection: PendingConnection? = null
++    /// Kept only in process memory, matching the desktop client's field-27 behavior.
++    private var lastCaptchaToken = ""
++
+     fun connect(id: String, password: String, remember: Boolean) {
+         if (connecting || session != null) return
++        val pending = PendingConnection(id, password, remember)
++        pendingConnection = pending
++        securityChallenge = null
++        startConnection(pending, lastCaptchaToken)
++    }
++
++    fun completeSecurityCheck(answer: String) {
++        val valid = SecurityCheckChallenge.validAnswer(answer) ?: return
++        val pending = pendingConnection ?: return
++        lastCaptchaToken = valid
++        securityChallenge = null
++        startConnection(pending, valid)
++    }
++
++    fun cancelSecurityCheck() {
++        securityChallenge = null
++        pendingConnection = null
++    }
++
++    private fun startConnection(pending: PendingConnection, captchaToken: String) {
++        if (connecting || session != null) return
+         connecting = true
+         val app = getApplication<Application>()
+         val text = app.localized().resources
+@@ -45,8 +53,9 @@ class ViewerViewModel(app: Application) : AndroidViewModel(app) {
+         viewModelScope.launch {
+             // Not cancellable: a handle that came back must be closed and freed, even if the screen is gone.
+             val result = withContext(Dispatchers.IO + NonCancellable) {
+                 runCatching {
+-                    Native.connect(app.filesDir.path, Build.MODEL, id, password, metrics.widthPixels, metrics.heightPixels)
++                    Native.connect(app.filesDir.path, Build.MODEL, pending.id, pending.password, captchaToken,
++                        metrics.widthPixels, metrics.heightPixels)
+                 }
+             }
+             connecting = false
+@@ -55,13 +63,22 @@ class ViewerViewModel(app: Application) : AndroidViewModel(app) {
+                 message = null
+                 session = RemoteSession(
+                     handle,
+                     app,
+                     text,
+                     // Remember only what actually connected.
+-                    onConnected = { rememberPartner(id, password, remember) },
++                    onConnected = {
++                        rememberPartner(pending.id, pending.password, pending.remember)
++                        pendingConnection = null
++                    },
+                     onClosed = { reason ->
+                         session = null
+-                        message = reason.ifEmpty { text.getString(R.string.session_ended) }
++                        val challenge = SecurityCheckChallenge.fromFailure(reason)
++                        if (challenge != null) {
++                            securityChallenge = challenge
++                            message = null
++                        } else {
++                            message = reason.ifEmpty { text.getString(R.string.session_ended) }
++                        }
+                     },
+                 ).also {
+                     it.start()
+diff --git a/AndroidViewer/app/src/main/java/io/github/whooslizi/androidviewer/ConnectScreen.kt b/AndroidViewer/app/src/main/java/io/github/whooslizi/androidviewer/ConnectScreen.kt
+index cb1e9886..00000000 100644
+--- a/AndroidViewer/app/src/main/java/io/github/whooslizi/androidviewer/ConnectScreen.kt
++++ b/AndroidViewer/app/src/main/java/io/github/whooslizi/androidviewer/ConnectScreen.kt
+@@ -84,4 +84,11 @@ fun ConnectScreen(model: ViewerViewModel) {
+         }
+     }
+     if (showSettings) SettingsDialog(onDismiss = { showSettings = false })
++    model.securityChallenge?.let { challenge ->
++        SecurityCheckDialog(
++            challenge = challenge,
++            onVerified = model::completeSecurityCheck,
++            onDismiss = model::cancelSecurityCheck,
++        )
++    }
+ }
+diff --git a/AndroidViewer/app/src/main/java/io/github/whooslizi/androidviewer/SecurityCheck.kt b/AndroidViewer/app/src/main/java/io/github/whooslizi/androidviewer/SecurityCheck.kt
+new file mode 100644
+index 00000000..00000000
+--- /dev/null
++++ b/AndroidViewer/app/src/main/java/io/github/whooslizi/androidviewer/SecurityCheck.kt
+@@ -0,0 +1,286 @@
++package io.github.whooslizi.androidviewer
++
++import android.content.Context
++import android.net.Uri
++import android.os.Handler
++import android.os.Looper
++import android.util.Base64
++import android.webkit.JavascriptInterface
++import android.webkit.WebResourceRequest
++import android.webkit.WebSettings
++import android.webkit.WebView
++import android.webkit.WebViewClient
++import androidx.compose.foundation.layout.Arrangement
++import androidx.compose.foundation.layout.Box
++import androidx.compose.foundation.layout.Column
++import androidx.compose.foundation.layout.Row
++import androidx.compose.foundation.layout.fillMaxHeight
++import androidx.compose.foundation.layout.fillMaxSize
++import androidx.compose.foundation.layout.fillMaxWidth
++import androidx.compose.foundation.layout.heightIn
++import androidx.compose.foundation.layout.matchParentSize
++import androidx.compose.foundation.layout.padding
++import androidx.compose.foundation.layout.widthIn
++import androidx.compose.material3.Button
++import androidx.compose.material3.CircularProgressIndicator
++import androidx.compose.material3.MaterialTheme
++import androidx.compose.material3.OutlinedButton
++import androidx.compose.material3.Surface
++import androidx.compose.material3.Text
++import androidx.compose.material3.TextButton
++import androidx.compose.runtime.Composable
++import androidx.compose.runtime.DisposableEffect
++import androidx.compose.runtime.getValue
++import androidx.compose.runtime.mutableStateOf
++import androidx.compose.runtime.remember
++import androidx.compose.runtime.rememberUpdatedState
++import androidx.compose.runtime.setValue
++import androidx.compose.ui.Alignment
++import androidx.compose.ui.Modifier
++import androidx.compose.ui.platform.LocalContext
++import androidx.compose.ui.unit.dp
++import androidx.compose.ui.viewinterop.AndroidView
++import androidx.compose.ui.window.Dialog
++import androidx.compose.ui.window.DialogProperties
++import org.json.JSONTokener
++import java.nio.charset.StandardCharsets
++import java.util.Locale
++
++/** Parameters received in UltraViewer command 60. */
++data class SecurityCheckChallenge(val esc: String, val extra: String) {
++    fun pageUrl(language: String): String = Uri.parse("https://www.ultraviewer.net/api/enter_captcha.aspx")
++        .buildUpon()
++        .appendQueryParameter("lang", language)
++        .appendQueryParameter("version", CLIENT_VERSION)
++        .appendQueryParameter("extra", extra)
++        .appendQueryParameter("esc", esc)
++        .build().toString()
++
++    companion object {
++        private const val FAILURE_MARKER = "UV_SECURITY_CHECK:"
++        private const val CLIENT_VERSION = "6.6.133"
++
++        fun fromFailure(reason: String): SecurityCheckChallenge? {
++            val start = reason.indexOf(FAILURE_MARKER)
++            if (start < 0) return null
++            val fields = reason.substring(start + FAILURE_MARKER.length).substringBefore('\n').split(':', limit = 2)
++            if (fields.size != 2) return null
++            return runCatching {
++                val flags = Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING
++                SecurityCheckChallenge(
++                    String(Base64.decode(fields[0], flags), StandardCharsets.UTF_8),
++                    String(Base64.decode(fields[1], flags), StandardCharsets.UTF_8),
++                )
++            }.getOrNull()
++        }
++
++        fun validAnswer(value: String): String? = value.takeIf {
++            it.isNotEmpty() && it.toByteArray(StandardCharsets.UTF_8).size <= 4096 &&
++                it.all { c -> c.code in 32..126 && c != ':' }
++        }
++    }
++}
++
++@Composable
++fun SecurityCheckDialog(
++    challenge: SecurityCheckChallenge,
++    onVerified: (String) -> Unit,
++    onDismiss: () -> Unit,
++) {
++    val context = LocalContext.current
++    val selectedLanguage = AppLanguage.get(context)
++    val deviceLanguage = context.resources.configuration.locales[0].language
++    val lang = if ((selectedLanguage.ifBlank { deviceLanguage }).lowercase(Locale.ROOT).startsWith("vi")) "vi" else "en"
++    val pageUrl = remember(challenge, lang) { challenge.pageUrl(lang) }
++    var loading by remember(pageUrl) { mutableStateOf(true) }
++    var pageError by remember(pageUrl) { mutableStateOf<String?>(null) }
++    val latestOnVerified by rememberUpdatedState(onVerified)
++
++    val host = remember(pageUrl) {
++        SecurityCheckWebViewHost(
++            context = context,
++            pageUrl = pageUrl,
++            onLoading = { loading = it },
++            onError = { pageError = it },
++            onAnswer = { latestOnVerified(it) },
++            errorText = context.getString(R.string.security_check_page_error),
++        )
++    }
++    DisposableEffect(host) { onDispose { host.destroy() } }
++
++    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
++        Surface(
++            modifier = Modifier.fillMaxWidth().fillMaxHeight(0.92f).widthIn(max = 640.dp).padding(12.dp),
++            shape = MaterialTheme.shapes.large,
++            tonalElevation = 6.dp,
++        ) {
++            Column(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
++                Text(context.getString(R.string.security_check_title), style = MaterialTheme.typography.titleLarge)
++                Text(context.getString(R.string.security_check_message), style = MaterialTheme.typography.bodyMedium)
++                Box(Modifier.fillMaxWidth().weight(1f).heightIn(min = 280.dp)) {
++                    AndroidView(factory = { host.webView }, modifier = Modifier.matchParentSize())
++                    if (loading && pageError == null) {
++                        CircularProgressIndicator(Modifier.align(Alignment.Center))
++                    }
++                    if (!pageError.isNullOrEmpty()) {
++                        Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surface.copy(alpha = 0.96f)) {
++                            Column(
++                                Modifier.fillMaxSize().padding(20.dp),
++                                verticalArrangement = Arrangement.Center,
++                                horizontalAlignment = Alignment.CenterHorizontally,
++                            ) {
++                                Text(pageError!!, style = MaterialTheme.typography.bodyMedium)
++                                OutlinedButton(onClick = host::reload, modifier = Modifier.padding(top = 12.dp)) {
++                                    Text(context.getString(R.string.security_check_reload))
++                                }
++                            }
++                        }
++                    }
++                }
++                Row(Modifier.fillMaxWidth(), horizontalArrangement = androidx.compose.foundation.layout.Arrangement.End) {
++                    TextButton(onClick = onDismiss) { Text(context.getString(R.string.security_check_cancel)) }
++                }
++            }
++        }
++    }
++}
++
++private class SecurityCheckWebViewHost(
++    context: Context,
++    pageUrl: String,
++    private val onLoading: (Boolean) -> Unit,
++    private val onError: (String) -> Unit,
++    private val onAnswer: (String) -> Unit,
++    private val errorText: String,
++) {
++    val webView = WebView(context)
++    private val handler = Handler(Looper.getMainLooper())
++    private var answerSent = false
++    private var destroyed = false
++
++    private val poll = object : Runnable {
++        override fun run() {
++            if (destroyed) return
++            if (!answerSent && !webView.isLoading && isTrusted(Uri.parse(webView.url ?: ""))) {
++                webView.evaluateJavascript(EXTRACT_ANSWER_JS) { raw ->
++                    val answer = runCatching { JSONTokener(raw ?: "\"\"").nextValue() as? String }.getOrNull()
++                    if (!answer.isNullOrEmpty()) accept(answer)
++                }
++            }
++            handler.postDelayed(this, 1500)
++        }
++    }
++
++    init {
++        webView.settings.apply {
++            javaScriptEnabled = true
++            domStorageEnabled = true
++            allowFileAccess = false
++            allowContentAccess = false
++            javaScriptCanOpenWindowsAutomatically = false
++            setSupportMultipleWindows(false)
++            mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
++            useWideViewPort = true
++            loadWithOverviewMode = true
++            builtInZoomControls = true
++            displayZoomControls = false
++        }
++        webView.addJavascriptInterface(CaptchaBridge { answer ->
++            handler.post {
++                if (isTrusted(Uri.parse(webView.url ?: ""))) accept(answer)
++            }
++        }, "external")
++        webView.webViewClient = object : WebViewClient() {
++            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
++                // The official page may embed an HTTPS challenge provider in an iframe.
++                if (!request.isForMainFrame && request.url.scheme.equals("https", true)) return false
++                if (isTrusted(request.url)) return false
++                if (request.isForMainFrame) onError(errorText)
++                return true
++            }
++
++            override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
++                if (!isTrusted(Uri.parse(url))) {
++                    onError(errorText)
++                    view.stopLoading()
++                } else {
++                    onLoading(true)
++                }
++            }
++
++            override fun onPageFinished(view: WebView, url: String) {
++                if (isTrusted(Uri.parse(url))) {
++                    onLoading(false)
++                    onError("")
++                }
++            }
++
++            override fun onReceivedError(view: WebView, request: WebResourceRequest, error: android.webkit.WebResourceError) {
++                if (request.isForMainFrame) {
++                    onLoading(false)
++                    onError(errorText)
++                }
++            }
++        }
++        webView.loadUrl(pageUrl)
++        handler.postDelayed(poll, 1500)
++    }
++
++    fun reload() {
++        if (destroyed) return
++        answerSent = false
++        onError("")
++        onLoading(true)
++        webView.reload()
++    }
++
++    fun destroy() {
++        if (destroyed) return
++        destroyed = true
++        handler.removeCallbacks(poll)
++        webView.stopLoading()
++        webView.removeJavascriptInterface("external")
++        webView.webChromeClient = null
++        webView.webViewClient = WebViewClient()
++        webView.removeAllViews()
++        webView.destroy()
++    }
++
++    private fun accept(rawAnswer: String) {
++        if (answerSent || destroyed) return
++        val answer = SecurityCheckChallenge.validAnswer(rawAnswer.trim()) ?: return
++        answerSent = true
++        handler.removeCallbacks(poll)
++        onAnswer(answer)
++    }
++
++    private fun isTrusted(uri: Uri): Boolean {
++        val host = uri.host?.lowercase(Locale.ROOT) ?: return false
++        return uri.scheme.equals("https", true) && (host == "ultraviewer.net" || host.endsWith(".ultraviewer.net"))
++    }
++
++    private class CaptchaBridge(private val deliver: (String) -> Unit) {
++        @JavascriptInterface
++        fun FromJS_CaptchaCorrect(firstArgument: String?, secondArgument: String?) {
++            deliver(secondArgument.orEmpty())
++        }
++    }
++
++    private companion object {
++        val EXTRACT_ANSWER_JS = """
++            (function () {
++                var html = document.documentElement ? document.documentElement.outerHTML : '';
++                var marker = '//captcha_correct::';
++                var at = html.indexOf(marker);
++                if (at < 0) return '';
++                var rest = html.substring(at + marker.length);
++                var split = rest.indexOf('::');
++                if (split < 0) return '';
++                var answer = rest.substring(split + 2);
++                var end = answer.indexOf('||');
++                if (end >= 0) answer = answer.substring(0, end);
++                return answer.trim();
++            })();
++        """.trimIndent()
++    }
++}
+diff --git a/AndroidViewer/app/src/main/res/values/strings.xml b/AndroidViewer/app/src/main/res/values/strings.xml
+index 2594eb32..00000000 100644
+--- a/AndroidViewer/app/src/main/res/values/strings.xml
++++ b/AndroidViewer/app/src/main/res/values/strings.xml
+@@ -1,2 +1,7 @@
+ <resources>
++    <string name="security_check_title">Security check</string>
++    <string name="security_check_message">UltraViewer wants to confirm that a person is using this phone. Complete the check below to continue.</string>
++    <string name="security_check_page_error">The security check page could not be opened. Check your internet connection and try again.</string>
++    <string name="security_check_reload">Reload</string>
++    <string name="security_check_cancel">Cancel</string>
+     <string name="app_name" translatable="false">AndroidViewer</string>
+diff --git a/AndroidViewer/app/src/main/res/values-vi/strings.xml b/AndroidViewer/app/src/main/res/values-vi/strings.xml
+index ea49ee6e..00000000 100644
+--- a/AndroidViewer/app/src/main/res/values-vi/strings.xml
++++ b/AndroidViewer/app/src/main/res/values-vi/strings.xml
+@@ -1,2 +1,7 @@
+ <resources>
++    <string name="security_check_title">Xác minh bảo mật</string>
++    <string name="security_check_message">UltraViewer cần xác nhận bạn là người dùng thật. Hoàn tất bước xác minh bên dưới để tiếp tục kết nối.</string>
++    <string name="security_check_page_error">Không mở được trang xác minh. Hãy kiểm tra kết nối Internet rồi thử tải lại.</string>
++    <string name="security_check_reload">Tải lại</string>
++    <string name="security_check_cancel">Hủy</string>
+     <string name="tagline">Điều khiển máy tính đang chạy UltraViewer.</string>

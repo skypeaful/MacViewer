@@ -1,4 +1,9 @@
 <resources>
+    <string name="security_check_title">Security check</string>
+    <string name="security_check_message">UltraViewer wants to confirm that a person is using this phone. Complete the check below to continue.</string>
+    <string name="security_check_page_error">The security check page could not be opened. Check your internet connection and try again.</string>
+    <string name="security_check_reload">Reload</string>
+    <string name="security_check_cancel">Cancel</string>
     <string name="app_name" translatable="false">AndroidViewer</string>
     <string name="tagline">Control a computer running UltraViewer.</string>
     <string name="partner_id">Partner ID</string>

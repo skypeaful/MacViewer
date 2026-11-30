@@ -109,6 +109,7 @@ impl Profile {
             operating_system: operating_system_wire_value(&kernel_release()),
             user_name: user_name_wire_value(&user_name()),
             custom_password: master_proof.unwrap_or_default(),
+            captcha_token: String::new(),
         };
         registration.text()?;
         write_private(&path, &stored.render())?;

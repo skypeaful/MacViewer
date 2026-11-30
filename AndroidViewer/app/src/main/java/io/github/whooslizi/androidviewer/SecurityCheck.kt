@@ -1,0 +1,286 @@
+package io.github.whooslizi.androidviewer
+
+import android.content.Context
+import android.net.Uri
+import android.os.Handler
+import android.os.Looper
+import android.util.Base64
+import android.webkit.JavascriptInterface
+import android.webkit.WebResourceRequest
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.matchParentSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import org.json.JSONTokener
+import java.nio.charset.StandardCharsets
+import java.util.Locale
+
+/** Parameters received in UltraViewer command 60. */
+data class SecurityCheckChallenge(val esc: String, val extra: String) {
+    fun pageUrl(language: String): String = Uri.parse("https://www.ultraviewer.net/api/enter_captcha.aspx")
+        .buildUpon()
+        .appendQueryParameter("lang", language)
+        .appendQueryParameter("version", CLIENT_VERSION)
+        .appendQueryParameter("extra", extra)
+        .appendQueryParameter("esc", esc)
+        .build().toString()
+
+    companion object {
+        private const val FAILURE_MARKER = "UV_SECURITY_CHECK:"
+        private const val CLIENT_VERSION = "6.6.133"
+
+        fun fromFailure(reason: String): SecurityCheckChallenge? {
+            val start = reason.indexOf(FAILURE_MARKER)
+            if (start < 0) return null
+            val fields = reason.substring(start + FAILURE_MARKER.length).substringBefore('\n').split(':', limit = 2)
+            if (fields.size != 2) return null
+            return runCatching {
+                val flags = Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING
+                SecurityCheckChallenge(
+                    String(Base64.decode(fields[0], flags), StandardCharsets.UTF_8),
+                    String(Base64.decode(fields[1], flags), StandardCharsets.UTF_8),
+                )
+            }.getOrNull()
+        }
+
+        fun validAnswer(value: String): String? = value.takeIf {
+            it.isNotEmpty() && it.toByteArray(StandardCharsets.UTF_8).size <= 4096 &&
+                it.all { c -> c.code in 32..126 && c != ':' }
+        }
+    }
+}
+
+@Composable
+fun SecurityCheckDialog(
+    challenge: SecurityCheckChallenge,
+    onVerified: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val context = LocalContext.current
+    val selectedLanguage = AppLanguage.get(context)
+    val deviceLanguage = context.resources.configuration.locales[0].language
+    val lang = if ((selectedLanguage.ifBlank { deviceLanguage }).lowercase(Locale.ROOT).startsWith("vi")) "vi" else "en"
+    val pageUrl = remember(challenge, lang) { challenge.pageUrl(lang) }
+    var loading by remember(pageUrl) { mutableStateOf(true) }
+    var pageError by remember(pageUrl) { mutableStateOf<String?>(null) }
+    val latestOnVerified by rememberUpdatedState(onVerified)
+
+    val host = remember(pageUrl) {
+        SecurityCheckWebViewHost(
+            context = context,
+            pageUrl = pageUrl,
+            onLoading = { loading = it },
+            onError = { pageError = it },
+            onAnswer = { latestOnVerified(it) },
+            errorText = context.getString(R.string.security_check_page_error),
+        )
+    }
+    DisposableEffect(host) { onDispose { host.destroy() } }
+
+    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Surface(
+            modifier = Modifier.fillMaxWidth().fillMaxHeight(0.92f).widthIn(max = 640.dp).padding(12.dp),
+            shape = MaterialTheme.shapes.large,
+            tonalElevation = 6.dp,
+        ) {
+            Column(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(context.getString(R.string.security_check_title), style = MaterialTheme.typography.titleLarge)
+                Text(context.getString(R.string.security_check_message), style = MaterialTheme.typography.bodyMedium)
+                Box(Modifier.fillMaxWidth().weight(1f).heightIn(min = 280.dp)) {
+                    AndroidView(factory = { host.webView }, modifier = Modifier.matchParentSize())
+                    if (loading && pageError == null) {
+                        CircularProgressIndicator(Modifier.align(Alignment.Center))
+                    }
+                    if (!pageError.isNullOrEmpty()) {
+                        Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surface.copy(alpha = 0.96f)) {
+                            Column(
+                                Modifier.fillMaxSize().padding(20.dp),
+                                verticalArrangement = Arrangement.Center,
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                            ) {
+                                Text(pageError!!, style = MaterialTheme.typography.bodyMedium)
+                                OutlinedButton(onClick = host::reload, modifier = Modifier.padding(top = 12.dp)) {
+                                    Text(context.getString(R.string.security_check_reload))
+                                }
+                            }
+                        }
+                    }
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = androidx.compose.foundation.layout.Arrangement.End) {
+                    TextButton(onClick = onDismiss) { Text(context.getString(R.string.security_check_cancel)) }
+                }
+            }
+        }
+    }
+}
+
+private class SecurityCheckWebViewHost(
+    context: Context,
+    pageUrl: String,
+    private val onLoading: (Boolean) -> Unit,
+    private val onError: (String) -> Unit,
+    private val onAnswer: (String) -> Unit,
+    private val errorText: String,
+) {
+    val webView = WebView(context)
+    private val handler = Handler(Looper.getMainLooper())
+    private var answerSent = false
+    private var destroyed = false
+
+    private val poll = object : Runnable {
+        override fun run() {
+            if (destroyed) return
+            if (!answerSent && !webView.isLoading && isTrusted(Uri.parse(webView.url ?: ""))) {
+                webView.evaluateJavascript(EXTRACT_ANSWER_JS) { raw ->
+                    val answer = runCatching { JSONTokener(raw ?: "\"\"").nextValue() as? String }.getOrNull()
+                    if (!answer.isNullOrEmpty()) accept(answer)
+                }
+            }
+            handler.postDelayed(this, 1500)
+        }
+    }
+
+    init {
+        webView.settings.apply {
+            javaScriptEnabled = true
+            domStorageEnabled = true
+            allowFileAccess = false
+            allowContentAccess = false
+            javaScriptCanOpenWindowsAutomatically = false
+            setSupportMultipleWindows(false)
+            mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+            useWideViewPort = true
+            loadWithOverviewMode = true
+            builtInZoomControls = true
+            displayZoomControls = false
+        }
+        webView.addJavascriptInterface(CaptchaBridge { answer ->
+            handler.post {
+                if (isTrusted(Uri.parse(webView.url ?: ""))) accept(answer)
+            }
+        }, "external")
+        webView.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                // The official page may embed an HTTPS challenge provider in an iframe.
+                if (!request.isForMainFrame && request.url.scheme.equals("https", true)) return false
+                if (isTrusted(request.url)) return false
+                if (request.isForMainFrame) onError(errorText)
+                return true
+            }
+
+            override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
+                if (!isTrusted(Uri.parse(url))) {
+                    onError(errorText)
+                    view.stopLoading()
+                } else {
+                    onLoading(true)
+                }
+            }
+
+            override fun onPageFinished(view: WebView, url: String) {
+                if (isTrusted(Uri.parse(url))) {
+                    onLoading(false)
+                    onError("")
+                }
+            }
+
+            override fun onReceivedError(view: WebView, request: WebResourceRequest, error: android.webkit.WebResourceError) {
+                if (request.isForMainFrame) {
+                    onLoading(false)
+                    onError(errorText)
+                }
+            }
+        }
+        webView.loadUrl(pageUrl)
+        handler.postDelayed(poll, 1500)
+    }
+
+    fun reload() {
+        if (destroyed) return
+        answerSent = false
+        onError("")
+        onLoading(true)
+        webView.reload()
+    }
+
+    fun destroy() {
+        if (destroyed) return
+        destroyed = true
+        handler.removeCallbacks(poll)
+        webView.stopLoading()
+        webView.removeJavascriptInterface("external")
+        webView.webChromeClient = null
+        webView.webViewClient = WebViewClient()
+        webView.removeAllViews()
+        webView.destroy()
+    }
+
+    private fun accept(rawAnswer: String) {
+        if (answerSent || destroyed) return
+        val answer = SecurityCheckChallenge.validAnswer(rawAnswer.trim()) ?: return
+        answerSent = true
+        handler.removeCallbacks(poll)
+        onAnswer(answer)
+    }
+
+    private fun isTrusted(uri: Uri): Boolean {
+        val host = uri.host?.lowercase(Locale.ROOT) ?: return false
+        return uri.scheme.equals("https", true) && (host == "ultraviewer.net" || host.endsWith(".ultraviewer.net"))
+    }
+
+    private class CaptchaBridge(private val deliver: (String) -> Unit) {
+        @JavascriptInterface
+        fun FromJS_CaptchaCorrect(firstArgument: String?, secondArgument: String?) {
+            deliver(secondArgument.orEmpty())
+        }
+    }
+
+    private companion object {
+        val EXTRACT_ANSWER_JS = """
+            (function () {
+                var html = document.documentElement ? document.documentElement.outerHTML : '';
+                var marker = '//captcha_correct::';
+                var at = html.indexOf(marker);
+                if (at < 0) return '';
+                var rest = html.substring(at + marker.length);
+                var split = rest.indexOf('::');
+                if (split < 0) return '';
+                var answer = rest.substring(split + 2);
+                var end = answer.indexOf('||');
+                if (end >= 0) answer = answer.substring(0, end);
+                return answer.trim();
+            })();
+        """.trimIndent()
+    }
+}

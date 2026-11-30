@@ -16,6 +16,8 @@ pub struct Registration {
     pub user_name: String,         // ASCII, or base64 of UTF-8
     /// Field 13: MD5(32 spaces + master password), hosts only; usually empty.
     pub custom_password: String,
+    /// Field 27: token returned by UltraViewer's interactive security check.
+    pub captcha_token: String,
 }
 
 impl Registration {
@@ -25,7 +27,7 @@ impl Registration {
             "3", &self.device_identity, &self.password, "0", &self.local_address, "0",
             &self.computer_name_b64, CLIENT_VERSION, &self.mac_address, "", &self.operating_system,
             "0", "", &self.custom_password, "0", "", &self.user_name, "0", "0", "0", "0", "0",
-            "0", "0", "0", "", "", "",
+            "0", "0", "0", "", "", &self.captcha_token,
         ])
     }
 }
@@ -245,13 +247,17 @@ pub(crate) mod tests {
             device_identity: "A".repeat(32), password: "12345678".into(), local_address: "192.0.2.10".into(),
             computer_name_b64: "aG9zdA==".into(), mac_address: "001122334455".into(),
             operating_system: "0|6|0|8|0|0".into(), user_name: "me".into(), custom_password: String::new(),
+            captcha_token: String::new(),
         }
     }
 
     #[test]
     fn messages_have_swift_field_layout() {
-        let text = sample_registration().text().unwrap();
+        let mut registration = sample_registration();
+        registration.captcha_token = "captcha-result".into();
+        let text = registration.text().unwrap();
         assert_eq!(text.split(':').count(), 28);
+        assert_eq!(text.split(':').nth(27), Some("captcha-result"));
         assert!(text.starts_with(&format!("3:{}:12345678:0:192.0.2.10:0:aG9zdA==:6.6.133:001122334455::", "A".repeat(32))));
 
         let lookup = lookup_text("123456789", "pw", "111", "12345678", 42, 420).unwrap();

@@ -12,7 +12,7 @@ object Native {
      * Starts connecting; throws IllegalStateException with a readable message on bad input.
      * [name] is what the Windows side shows for this phone; [width]×[height] is its screen.
      */
-    external fun connect(configDir: String, name: String, id: String, password: String, width: Int, height: Int): Long
+    external fun connect(configDir: String, name: String, id: String, password: String, captchaToken: String, width: Int, height: Int): Long
 
     /** Next event as tab-separated text (see [SessionEvent.parse]), or null after [timeoutMs]. */
     external fun nextEvent(handle: Long, timeoutMs: Int): String?

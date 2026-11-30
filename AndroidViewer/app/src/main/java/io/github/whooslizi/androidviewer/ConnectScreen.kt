@@ -100,4 +100,11 @@ fun ConnectScreen(model: ViewerViewModel) {
         }
     }
     if (showSettings) SettingsDialog(onDismiss = { showSettings = false })
+    model.securityChallenge?.let { challenge ->
+        SecurityCheckDialog(
+            challenge = challenge,
+            onVerified = model::completeSecurityCheck,
+            onDismiss = model::cancelSecurityCheck,
+        )
+    }
 }

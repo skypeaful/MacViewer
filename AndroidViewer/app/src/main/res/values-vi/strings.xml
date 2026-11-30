@@ -1,4 +1,9 @@
 <resources>
+    <string name="security_check_title">Xác minh bảo mật</string>
+    <string name="security_check_message">UltraViewer cần xác nhận bạn là người dùng thật. Hoàn tất bước xác minh bên dưới để tiếp tục kết nối.</string>
+    <string name="security_check_page_error">Không mở được trang xác minh. Hãy kiểm tra kết nối Internet rồi thử tải lại.</string>
+    <string name="security_check_reload">Tải lại</string>
+    <string name="security_check_cancel">Hủy</string>
     <string name="tagline">Điều khiển máy tính đang chạy UltraViewer.</string>
     <string name="partner_id">ID đối tác</string>
     <string name="password">Mật khẩu</string>

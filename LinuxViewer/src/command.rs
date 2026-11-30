@@ -8,6 +8,9 @@
 use crate::messages::{self, LookupReply, PeerInfo, Registration, RegistrationReply};
 use crate::tls::{self, FrameReader, FrameWriter};
 use crate::wire::{command_keepalive_envelope, decode_envelope, system_envelope, CommandCipher, Envelope, Result};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
+use std::fmt;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -15,9 +18,42 @@ pub const COMMAND_HOST: &str = "functions3.ultraviewer.net";
 pub const COMMAND_PORT: u16 = 443;
 /// Deadline for the `3:` and `8:` replies (Swift armDeadline).
 pub const REPLY_TIMEOUT: Duration = Duration::from_secs(20);
-/// Command 60 answers the registration with a security check (the Windows
-/// client's CAPTCHA) that LinuxViewer cannot show yet.
-pub const VERIFICATION_REQUIRED: &str = "UltraViewer is asking this computer for a security check that LinuxViewer cannot show yet. This can happen after many connections in a short time. Wait a while and try again.";
+/// Human-readable description of command 60. The Android adapter also reads
+/// the structured marker appended by `VerificationRequired::fmt`.
+pub const VERIFICATION_REQUIRED: &str = "UltraViewer is asking for a security check. Complete it to continue.";
+pub const VERIFICATION_MARKER: &str = "UV_SECURITY_CHECK:";
+
+/// The challenge fields from UltraViewer command 60. They are not a CAPTCHA
+/// answer; they are passed to UltraViewer's official verification page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerificationRequired {
+    pub esc: String,
+    pub extra: String,
+}
+
+impl VerificationRequired {
+    fn from_command(payload: &[u8]) -> Option<Self> {
+        if payload != b"60" && !payload.starts_with(b"60:") {
+            return None;
+        }
+        let text = String::from_utf8_lossy(payload);
+        let mut fields = text.split(':');
+        let _ = fields.next();
+        Some(Self {
+            esc: fields.next().unwrap_or_default().to_string(),
+            extra: fields.next().unwrap_or_default().to_string(),
+        })
+    }
+}
+
+impl fmt::Display for VerificationRequired {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}\n{}{}:{}", VERIFICATION_REQUIRED, VERIFICATION_MARKER,
+               URL_SAFE_NO_PAD.encode(self.esc.as_bytes()), URL_SAFE_NO_PAD.encode(self.extra.as_bytes()))
+    }
+}
+
+impl std::error::Error for VerificationRequired {}
 /// How long one ID server gets to answer the registration.
 pub const SERVER_REPLY_TIMEOUT: Duration = Duration::from_secs(6);
 /// frmMain.tmPingServer interval.
@@ -47,7 +83,7 @@ impl CommandConnection {
             match Self::register_at(&addr.ip().to_string(), text.as_bytes()) {
                 Ok(connection) => return Ok(connection),
                 // Every server asks the same check; trying others does not help.
-                Err(e) if e.to_string() == VERIFICATION_REQUIRED => return Err(e),
+                Err(e) if e.downcast_ref::<VerificationRequired>().is_some() => return Err(e),
                 Err(e) => last = Some(e),
             }
         }
@@ -65,9 +101,9 @@ impl CommandConnection {
                 sender.shutdown();
                 return Err("The UltraViewer ID servers did not answer. Try again in a moment.".into());
             };
-            if payload.starts_with(b"60:") {
+            if let Some(challenge) = VerificationRequired::from_command(&payload) {
                 sender.shutdown();
-                return Err(VERIFICATION_REQUIRED.into());
+                return Err(Box::new(challenge));
             }
             if payload.starts_with(b"3:") {
                 let reply = messages::parse_registration_reply(&payload)?;
@@ -239,6 +275,17 @@ mod tests {
         assert_eq!(parse_utc_offset("+0700"), Some(420));
         assert_eq!(parse_utc_offset("-0330"), Some(-210));
         assert_eq!(parse_utc_offset("0700"), None);
+    }
+
+    #[test]
+    fn parses_security_check_command_without_matching_other_commands() {
+        let challenge = VerificationRequired::from_command(b"60:Ab12:x9 z").unwrap();
+        assert_eq!(challenge.esc, "Ab12");
+        assert_eq!(challenge.extra, "x9 z");
+        assert!(VerificationRequired::from_command(b"60").is_some());
+        assert!(VerificationRequired::from_command(b"60:").is_some());
+        assert!(VerificationRequired::from_command(b"600:1").is_none());
+        assert!(VerificationRequired::from_command(b"3:443:123").is_none());
     }
 
     #[test]

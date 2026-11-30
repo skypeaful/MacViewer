@@ -73,7 +73,7 @@ macro_rules! jni_fn {
 static ENVIRONMENT: Once = Once::new();
 
 // `name` is what the Windows side shows for this viewer (the phone model).
-jni_fn!(connect(env: JNIEnv, _c: JClass, config_dir: JString, name: JString, id: JString, password: JString,
+jni_fn!(connect(env: JNIEnv, _c: JClass, config_dir: JString, name: JString, id: JString, password: JString, captcha_token: JString,
                 width: jint, height: jint) -> jlong {
     let mut env = env;
     // Profile reads its folder and display name from the environment. Both are
@@ -83,8 +83,9 @@ jni_fn!(connect(env: JNIEnv, _c: JClass, config_dir: JString, name: JString, id:
         std::env::set_var("XDG_CONFIG_HOME", dir);
         std::env::set_var("LINUXVIEWER_NAME", name);
     });
-    let (id, password) = (string(&mut env, &id), string(&mut env, &password));
-    let result = Profile::load_or_create().and_then(|profile| {
+    let (id, password, captcha_token) = (string(&mut env, &id), string(&mut env, &password), string(&mut env, &captcha_token));
+    let result = Profile::load_or_create().and_then(|mut profile| {
+        profile.registration.captcha_token = captcha_token;
         let (tx, rx) = mpsc::channel();
         let options = ConnectOptions { local_screen: Some((width as u32, height as u32)), ..Default::default() };
         let session = client::connect_with(&profile, &id, &password, options, Box::new(move |e| { let _ = tx.send(e); }))?;

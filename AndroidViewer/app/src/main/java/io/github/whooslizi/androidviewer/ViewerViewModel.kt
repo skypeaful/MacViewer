@@ -36,7 +36,35 @@ class ViewerViewModel(app: Application) : AndroidViewModel(app) {
     var recents by mutableStateOf(credentials.recents)
         private set
 
+    var securityChallenge by mutableStateOf<SecurityCheckChallenge?>(null)
+        private set
+    private data class PendingConnection(val id: String, val password: String, val remember: Boolean)
+    private var pendingConnection: PendingConnection? = null
+    /// Kept only in process memory, matching the desktop client's field-27 behavior.
+    private var lastCaptchaToken = ""
+
     fun connect(id: String, password: String, remember: Boolean) {
+        if (connecting || session != null) return
+        val pending = PendingConnection(id, password, remember)
+        pendingConnection = pending
+        securityChallenge = null
+        startConnection(pending, lastCaptchaToken)
+    }
+
+    fun completeSecurityCheck(answer: String) {
+        val valid = SecurityCheckChallenge.validAnswer(answer) ?: return
+        val pending = pendingConnection ?: return
+        lastCaptchaToken = valid
+        securityChallenge = null
+        startConnection(pending, valid)
+    }
+
+    fun cancelSecurityCheck() {
+        securityChallenge = null
+        pendingConnection = null
+    }
+
+    private fun startConnection(pending: PendingConnection, captchaToken: String) {
         if (connecting || session != null) return
         connecting = true
         val app = getApplication<Application>()
@@ -47,7 +75,8 @@ class ViewerViewModel(app: Application) : AndroidViewModel(app) {
             // Not cancellable: a handle that came back must be closed and freed, even if the screen is gone.
             val result = withContext(Dispatchers.IO + NonCancellable) {
                 runCatching {
-                    Native.connect(app.filesDir.path, Build.MODEL, id, password, metrics.widthPixels, metrics.heightPixels)
+                    Native.connect(app.filesDir.path, Build.MODEL, pending.id, pending.password, captchaToken,
+                        metrics.widthPixels, metrics.heightPixels)
                 }
             }
             connecting = false
@@ -59,10 +88,19 @@ class ViewerViewModel(app: Application) : AndroidViewModel(app) {
                     app,
                     text,
                     // Remember only what actually connected.
-                    onConnected = { rememberPartner(id, password, remember) },
+                    onConnected = {
+                        rememberPartner(pending.id, pending.password, pending.remember)
+                        pendingConnection = null
+                    },
                     onClosed = { reason ->
                         session = null
-                        message = reason.ifEmpty { text.getString(R.string.session_ended) }
+                        val challenge = SecurityCheckChallenge.fromFailure(reason)
+                        if (challenge != null) {
+                            securityChallenge = challenge
+                            message = null
+                        } else {
+                            message = reason.ifEmpty { text.getString(R.string.session_ended) }
+                        }
                     },
                 ).also {
                     it.start()
