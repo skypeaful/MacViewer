@@ -18,7 +18,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.matchParentSize
+
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material3.Button
@@ -157,11 +157,13 @@ private class SecurityCheckWebViewHost(
     private val handler = Handler(Looper.getMainLooper())
     private var answerSent = false
     private var destroyed = false
+    private var isLoading = true
+
 
     private val poll = object : Runnable {
         override fun run() {
             if (destroyed) return
-            if (!answerSent && !webView.isLoading && isTrusted(Uri.parse(webView.url ?: ""))) {
+            if (!answerSent && !isLoading && isTrusted(Uri.parse(webView.url ?: ""))) {
                 webView.evaluateJavascript(EXTRACT_ANSWER_JS) { raw ->
                     val answer = runCatching { JSONTokener(raw ?: "\"\"").nextValue() as? String }.getOrNull()
                     if (!answer.isNullOrEmpty()) accept(answer)
@@ -200,39 +202,48 @@ private class SecurityCheckWebViewHost(
             }
 
             override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
-                if (!isTrusted(Uri.parse(url))) {
-                    onError(errorText)
-                    view.stopLoading()
-                } else {
-                    onLoading(true)
-                }
-            }
+    if (!isTrusted(Uri.parse(url))) {
+        isLoading = false
+        onError(errorText)
+        view.stopLoading()
+    } else {
+        isLoading = true
+        onLoading(true)
+    }
+}
+
 
             override fun onPageFinished(view: WebView, url: String) {
-                if (isTrusted(Uri.parse(url))) {
-                    onLoading(false)
-                    onError("")
-                }
-            }
+    if (isTrusted(Uri.parse(url))) {
+        isLoading = false
+        onLoading(false)
+        onError("")
+    }
+}
+
 
             override fun onReceivedError(view: WebView, request: WebResourceRequest, error: android.webkit.WebResourceError) {
-                if (request.isForMainFrame) {
-                    onLoading(false)
-                    onError(errorText)
-                }
-            }
+    if (request.isForMainFrame) {
+        isLoading = false
+        onLoading(false)
+        onError(errorText)
+    }
+}
+
         }
         webView.loadUrl(pageUrl)
         handler.postDelayed(poll, 1500)
     }
 
     fun reload() {
-        if (destroyed) return
-        answerSent = false
-        onError("")
-        onLoading(true)
-        webView.reload()
-    }
+    if (destroyed) return
+    answerSent = false
+    isLoading = true
+    onError("")
+    onLoading(true)
+    webView.reload()
+}
+
 
     fun destroy() {
         if (destroyed) return
