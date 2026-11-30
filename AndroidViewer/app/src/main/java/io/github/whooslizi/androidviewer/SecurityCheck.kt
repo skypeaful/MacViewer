@@ -9,8 +9,10 @@ import android.os.Handler
 import android.os.Looper
 import android.util.Base64
 import android.view.ViewGroup
+import android.webkit.ConsoleMessage
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
+import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
@@ -170,6 +172,7 @@ private class SecurityCheckWebViewHost(
 ) {
     val webView = WebView(context)
     private val handler = Handler(Looper.getMainLooper())
+    private val consoleLogs = mutableListOf<String>()
     private var answerSent = false
     private var destroyed = false
     private var isLoading = true
@@ -206,7 +209,7 @@ private class SecurityCheckWebViewHost(
             loadWithOverviewMode = true
             builtInZoomControls = true
             displayZoomControls = false
-            userAgentString = userAgentString.replace("; wv", "")
+            userAgentString = DESKTOP_USER_AGENT
         }
         webView.addJavascriptInterface(CaptchaBridge { name, secondArg ->
             handler.post {
@@ -218,9 +221,17 @@ private class SecurityCheckWebViewHost(
             }
         }, BRIDGE_NAME)
 
+        webView.webChromeClient = object : WebChromeClient() {
+            override fun onConsoleMessage(consoleMessage: ConsoleMessage): Boolean {
+                val entry = "[${consoleMessage.messageLevel()}] L${consoleMessage.lineNumber()}: ${consoleMessage.message()}"
+                if (consoleLogs.size >= 30) consoleLogs.removeAt(0)
+                consoleLogs.add(entry)
+                return super.onConsoleMessage(consoleMessage)
+            }
+        }
+
         webView.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
-                // Allow all subframes/iframes like macOS WKWebView; only guard main frame host.
                 if (!request.isForMainFrame) return false
                 if (isTrusted(request.url)) return false
                 onError(errorText)
@@ -265,23 +276,17 @@ private class SecurityCheckWebViewHost(
     }
 
     fun copyDebugInfo(context: Context) {
-        val currentUrl = webView.url.orEmpty()
-        val nativeCookie = CookieManager.getInstance().getCookie(currentUrl).orEmpty()
         webView.evaluateJavascript(DEBUG_DUMP_JS) { raw ->
             val domInfo = runCatching { JSONTokener(raw ?: "\"\"").nextValue() as? String }.getOrNull().orEmpty()
             val report = buildString {
-                appendLine("=== PAGE URL ===")
-                appendLine(pageUrl)
-                appendLine("=== CURRENT URL ===")
-                appendLine(currentUrl)
-                appendLine("=== NATIVE COOKIE ===")
-                appendLine(nativeCookie)
-                appendLine("=== DOM INFO ===")
+                appendLine("=== CONSOLE LOGS ===")
+                if (consoleLogs.isEmpty()) appendLine("(none)") else consoleLogs.forEach { appendLine(it) }
+                appendLine("=== SCRIPT & HIDDEN INPUTS ===")
                 appendLine(domInfo)
             }
             val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
             clipboard.setPrimaryClip(ClipData.newPlainText("captcha-debug", report))
-            Toast.makeText(context, "Đã copy Debug vào Clipboard", Toast.LENGTH_SHORT).show()
+            Toast.makeText(context, "Đã copy Script & Log vào Clipboard", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -339,6 +344,8 @@ private class SecurityCheckWebViewHost(
 
     private companion object {
         const val BRIDGE_NAME = "avSecurityCheck"
+        const val DESKTOP_USER_AGENT =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
         val EXTERNAL_PROXY_JS = """
             (function () {
@@ -393,16 +400,13 @@ private class SecurityCheckWebViewHost(
 
         val DEBUG_DUMP_JS = """
             (function () {
-                var imgs = Array.prototype.map.call(document.querySelectorAll('img'), function (i) { return i.src; });
-                var frames = Array.prototype.map.call(document.querySelectorAll('iframe'), function (f) { return f.src; });
-                var forms = Array.prototype.map.call(document.querySelectorAll('form'), function (f) { return f.outerHTML; });
-                return JSON.stringify({
-                    docCookie: document.cookie,
-                    imgs: imgs,
-                    frames: frames,
-                    bodySnippet: document.body ? document.body.innerHTML.substring(0, 3000) : '',
-                    formsCount: forms.length
-                }, null, 2);
+                var hiddens = Array.prototype.map.call(document.querySelectorAll('input[type="hidden"]'), function (e) {
+                    return (e.id ? '#' + e.id : '') + '[' + e.name + ']=' + e.value;
+                });
+                var scripts = Array.prototype.map.call(document.querySelectorAll('script'), function (s) {
+                    return s.src ? ('SRC:' + s.src) : s.textContent;
+                });
+                return JSON.stringify({ hiddenInputs: hiddens, scripts: scripts }, null, 2);
             })();
         """.trimIndent()
 
