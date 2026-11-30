@@ -1,6 +1,6 @@
 //! RelayCommandConnection.swift + the command-channel parts of
 //! UltraViewerRelaySession / UltraViewerHostSession: functions3.ultraviewer.net:443,
-//! registration (`3:` reply), lookup (`8:` reply) and the 60 s keepalive. OWNER: net.
+//! registration (`3:` reply), lookup (`8:` reply) and the 30 s keepalive. OWNER: net.
 //!
 //! Outgoing commands are 3DES-encrypted with the server cipher inside a
 //! `01 00` system envelope; server replies arrive as plain `01` system payloads.
@@ -11,6 +11,8 @@ use crate::wire::{command_keepalive_envelope, decode_envelope, system_envelope, 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -48,16 +50,98 @@ impl VerificationRequired {
 
 impl fmt::Display for VerificationRequired {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}\n{}{}:{}", VERIFICATION_REQUIRED, VERIFICATION_MARKER,
-               URL_SAFE_NO_PAD.encode(self.esc.as_bytes()), URL_SAFE_NO_PAD.encode(self.extra.as_bytes()))
+        write!(
+            f,
+            "{}\n{}{}:{}",
+            VERIFICATION_REQUIRED,
+            VERIFICATION_MARKER,
+            URL_SAFE_NO_PAD.encode(self.esc.as_bytes()),
+            URL_SAFE_NO_PAD.encode(self.extra.as_bytes())
+        )
     }
 }
 
 impl std::error::Error for VerificationRequired {}
+
 /// How long one ID server gets to answer the registration.
 pub const SERVER_REPLY_TIMEOUT: Duration = Duration::from_secs(6);
-/// frmMain.tmPingServer interval.
-pub const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(60);
+/// Command-channel keepalive interval (30 s avoids ~70 s server/NAT drops).
+pub const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
+/// Keepalive interval while waiting for the user to solve command 60.
+pub const CAPTCHA_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
+/// Maximum time to keep an unresolved command-60 connection open.
+pub const CAPTCHA_WAIT_TIMEOUT: Duration = Duration::from_secs(300);
+
+struct PendingVerification {
+    reader: FrameReader,
+    sender: CommandSender,
+    stop_keepalive: Arc<AtomicBool>,
+    expires_at: Instant,
+}
+
+impl PendingVerification {
+    fn close(self) {
+        self.stop_keepalive.store(true, Ordering::Relaxed);
+        self.sender.shutdown();
+    }
+}
+
+static PENDING_VERIFICATION: Mutex<Option<PendingVerification>> = Mutex::new(None);
+
+fn take_pending() -> Option<PendingVerification> {
+    let mut guard = PENDING_VERIFICATION.lock().unwrap_or_else(|e| e.into_inner());
+    guard.take()
+}
+
+fn park_pending(reader: FrameReader, sender: CommandSender) {
+    let stop = Arc::new(AtomicBool::new(false));
+    let keepalive_stop = Arc::clone(&stop);
+    let keepalive_sender = sender.clone();
+    let deadline = Instant::now() + CAPTCHA_WAIT_TIMEOUT;
+    thread::spawn(move || {
+        let tick = Duration::from_millis(250);
+        let mut next = Instant::now() + CAPTCHA_KEEPALIVE_INTERVAL;
+        while !keepalive_stop.load(Ordering::Relaxed) && !keepalive_sender.is_closed() {
+            if Instant::now() >= deadline {
+                keepalive_sender.shutdown();
+                return;
+            }
+            thread::sleep(tick);
+            if keepalive_stop.load(Ordering::Relaxed) {
+                return;
+            }
+            if Instant::now() >= next {
+                if keepalive_sender.keepalive().is_err() {
+                    keepalive_sender.shutdown();
+                    return;
+                }
+                next = Instant::now() + CAPTCHA_KEEPALIVE_INTERVAL;
+            }
+        }
+    });
+
+    let pending = PendingVerification {
+        reader,
+        sender,
+        stop_keepalive: stop,
+        expires_at: deadline,
+    };
+    let old = {
+        let mut guard = PENDING_VERIFICATION.lock().unwrap_or_else(|e| e.into_inner());
+        guard.replace(pending)
+    };
+    if let Some(old) = old {
+        old.close();
+    }
+}
+
+/// Closes any command connection being kept alive for a pending security check
+/// (optional: can be called from JNI when the user cancels the dialog).
+pub fn clear_pending_verification() {
+    if let Some(pending) = take_pending() {
+        pending.close();
+    }
+}
 
 /// Receiving half of the registered command channel (one thread owns it).
 pub struct CommandConnection {
@@ -74,10 +158,26 @@ pub struct CommandSender {
 
 impl CommandConnection {
     /// Opens the command channel, sends registration and waits for the `3:` reply.
-    /// Some ID servers accept TLS but never answer; each resolved server gets
-    /// `SERVER_REPLY_TIMEOUT` before the next one is tried.
+    /// If a previous attempt received command 60, reuses that live connection
+    /// first (as in the Windows client and LinuxViewer) before falling back to
+    /// opening a fresh connection.
     pub fn register(registration: &Registration) -> Result<Self> {
         let text = registration.text()?;
+        if let Some(pending) = take_pending() {
+            pending.stop_keepalive.store(true, Ordering::Relaxed);
+            if !pending.sender.is_closed() && Instant::now() < pending.expires_at {
+                match Self::register_on(pending.reader, pending.sender, text.as_bytes()) {
+                    Ok(connection) => return Ok(connection),
+                    Err(e) if e.downcast_ref::<VerificationRequired>().is_some() => return Err(e),
+                    Err(_) => {
+                        // Connection dropped while solving captcha; fall back to opening a new one.
+                    }
+                }
+            } else {
+                pending.sender.shutdown();
+            }
+        }
+
         let mut last: Option<crate::wire::Error> = None;
         for addr in tls::resolve_ipv4(COMMAND_HOST, COMMAND_PORT)? {
             match Self::register_at(&addr.ip().to_string(), text.as_bytes()) {
@@ -91,22 +191,44 @@ impl CommandConnection {
     }
 
     fn register_at(address: &str, text: &[u8]) -> Result<Self> {
-        let (mut reader, writer) = tls::open(address, COMMAND_PORT, COMMAND_HOST)?;
+        let (reader, writer) = tls::open(address, COMMAND_PORT, COMMAND_HOST)?;
         let sender = CommandSender { writer };
-        sender.send(text)?;
+        Self::register_on(reader, sender, text)
+    }
+
+    fn register_on(mut reader: FrameReader, sender: CommandSender, text: &[u8]) -> Result<Self> {
+        if let Err(e) = sender.send(text) {
+            sender.shutdown();
+            return Err(e);
+        }
         let deadline = Instant::now() + SERVER_REPLY_TIMEOUT;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
-            let Some(payload) = recv_system(&mut reader, left)? else {
-                sender.shutdown();
-                return Err("The UltraViewer ID servers did not answer. Try again in a moment.".into());
+            let payload = match recv_system(&mut reader, left) {
+                Ok(Some(payload)) => payload,
+                Ok(None) => {
+                    sender.shutdown();
+                    return Err("The UltraViewer ID servers did not answer. Try again in a moment.".into());
+                }
+                Err(e) => {
+                    sender.shutdown();
+                    return Err(e);
+                }
             };
             if let Some(challenge) = VerificationRequired::from_command(&payload) {
-                sender.shutdown();
+                // Keep the connection open with periodic keepalives: the server
+                // forgets the challenge if this connection closes.
+                park_pending(reader, sender);
                 return Err(Box::new(challenge));
             }
             if payload.starts_with(b"3:") {
-                let reply = messages::parse_registration_reply(&payload)?;
+                let reply = match messages::parse_registration_reply(&payload) {
+                    Ok(reply) => reply,
+                    Err(e) => {
+                        sender.shutdown();
+                        return Err(e);
+                    }
+                };
                 return Ok(CommandConnection { reader, sender, reply });
             }
         }
@@ -146,8 +268,13 @@ impl CommandConnection {
     }
 
     /// `lookup` advertising a LAN-direct listener (messages::direct_details_text).
-    pub fn lookup_with(&mut self, target_id: &str, password: &str, local_password: &str,
-                       direct_details: &str) -> Result<PeerInfo> {
+    pub fn lookup_with(
+        &mut self,
+        target_id: &str,
+        password: &str,
+        local_password: &str,
+        direct_details: &str,
+    ) -> Result<PeerInfo> {
         let correlation = loop {
             let b = crate::wire::random_bytes(4);
             let n = i32::from_le_bytes([b[0], b[1], b[2], b[3]]) & i32::MAX;
@@ -156,8 +283,17 @@ impl CommandConnection {
             }
         };
         let text = messages::lookup_fields(&messages::LookupRequest {
-            target_id, password, license: "", license2: "", local_id: &self.reply.id, local_password, correlation,
-            referral: "0", payment: "0", tz_offset_minutes: local_utc_offset_minutes(), dictionary_count: 1,
+            target_id,
+            password,
+            license: "",
+            license2: "",
+            local_id: &self.reply.id,
+            local_password,
+            correlation,
+            referral: "0",
+            payment: "0",
+            tz_offset_minutes: local_utc_offset_minutes(),
+            dictionary_count: 1,
             direct_details,
         })?;
         self.sender.send(text.as_bytes())?;
@@ -216,9 +352,10 @@ impl CommandSender {
                 thread::sleep(tick);
                 if Instant::now() >= next {
                     if s.keepalive().is_err() {
+                        s.shutdown();
                         return;
                     }
-                    next += interval;
+                    next = Instant::now() + interval;
                 }
             }
         });
