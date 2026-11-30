@@ -50,6 +50,7 @@ fun ViewerScreen(session: RemoteSession) {
     var keyboard by rememberSaveable { mutableStateOf(false) }
     var showPointer by rememberSaveable { mutableStateOf(true) }
     var trackpad by rememberSaveable { mutableStateOf(false) }
+    var panMode by rememberSaveable { mutableStateOf(false) }
     val pickFile = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         uri?.let(session::sendFile)
     }
@@ -59,6 +60,7 @@ fun ViewerScreen(session: RemoteSession) {
     // The gesture loop outlives recompositions; it must read the latest transform.
     val currentTransform by rememberUpdatedState(transform)
     val currentTrackpad by rememberUpdatedState(trackpad)
+    val currentPanMode by rememberUpdatedState(panMode)
     LaunchedEffect(session.monitor) {
         zoom = 1f
         pan = Offset.Zero
@@ -74,15 +76,20 @@ fun ViewerScreen(session: RemoteSession) {
                 if (session.viewOnly) stringResource(R.string.view_only) else session.status,
                 Modifier.weight(1f), maxLines = 1, style = MaterialTheme.typography.bodyMedium,
             )
-            TextButton(onClick = { trackpad = !trackpad }) {
-                Text(if (trackpad) "Chuột ✓" else "Chuột")
-            }
+            TextButton(onClick = {
+                trackpad = !trackpad
+                if (trackpad) panMode = false
+            }) { Text(if (trackpad) "Chuột ✓" else "Chuột") }
+            TextButton(onClick = {
+                panMode = !panMode
+                if (panMode) trackpad = false
+            }) { Text(if (panMode) "Di chuyển ✓" else "Di chuyển") }
             TextButton(onClick = { keyboard = !keyboard }) { Text(stringResource(if (keyboard) R.string.hide_keys else R.string.keyboard)) }
             TextButton(onClick = { zoom = 1f; pan = Offset.Zero }) { Text(stringResource(R.string.fit)) }
             TextButton(onClick = { session.disconnect() }) { Text(stringResource(R.string.disconnect)) }
             SessionMenu(
                 session, showPointer, onShowPointer = { showPointer = it },
-                trackpad = trackpad, onTrackpad = { trackpad = it },
+                trackpad = trackpad, onTrackpad = { trackpad = it; if (it) panMode = false },
                 onScreenshot = {
                     val b = session.bitmap
                     if (b != null && view != null) saveScreenshot(context, b, view) {
@@ -104,6 +111,7 @@ fun ViewerScreen(session: RemoteSession) {
                     },
                     isZoomed = { zoom > 1f },
                     trackpad = { currentTrackpad },
+                    panMode = { currentPanMode },
                 )
             },
         ) {
