@@ -96,6 +96,7 @@ class ViewerViewModel(app: Application) : AndroidViewModel(app) {
                         session = null
                         val challenge = SecurityCheckChallenge.fromFailure(reason)
                         if (challenge != null) {
+                            lastCaptchaToken = ""
                             securityChallenge = challenge
                             message = null
                         } else {
