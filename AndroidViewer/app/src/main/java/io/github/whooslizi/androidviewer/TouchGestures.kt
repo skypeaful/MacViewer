@@ -26,6 +26,8 @@ private const val DOUBLE_TAP_SLOP = 3
  * a double-click), long press = right click, one-finger drag = left drag.
  * Two fingers pinch-zoom and pan; when not zoomed they scroll the wheel.
  * In [trackpad] mode one finger moves the pointer instead (see [trackpadGesture]).
+ * In [panMode] all remote mouse input is disabled; 1 finger pans freely in any
+ * direction and 2 fingers pinch-zoom/pan.
  */
 suspend fun PointerInputScope.remoteTouchGestures(
     session: RemoteSession,
@@ -33,6 +35,7 @@ suspend fun PointerInputScope.remoteTouchGestures(
     onPinch: (factor: Float, centroid: Offset, move: Offset) -> Unit,
     isZoomed: () -> Boolean,
     trackpad: () -> Boolean,
+    panMode: () -> Boolean = { false },
 ) {
     var lastTap = 0L
     var lastTapTouch = Offset.Zero
@@ -41,6 +44,10 @@ suspend fun PointerInputScope.remoteTouchGestures(
     fun toCanvas(p: Offset) = transform()?.toCanvas(p) ?: IntOffset.Zero
     awaitEachGesture {
         val down = awaitFirstDown()
+        if (panMode()) {
+            panOnlyGesture(down, onPinch)
+            return@awaitEachGesture
+        }
         val gesture = classify(down)
         val t = transform()
         if (trackpad() && t != null && gesture != Gesture.TwoFingers) {
@@ -80,6 +87,38 @@ suspend fun PointerInputScope.remoteTouchGestures(
             }
             Gesture.TwoFingers -> twoFingers(session, onPinch, isZoomed)
         }
+    }
+}
+
+/**
+ * Pure viewport navigation: 1 finger pans freely in all directions, 2+ fingers
+ * pinch-zoom and pan. Never sends any click, drag, or scroll to the remote host.
+ */
+private suspend fun AwaitPointerEventScope.panOnlyGesture(
+    down: PointerInputChange,
+    onPinch: (factor: Float, centroid: Offset, move: Offset) -> Unit,
+) {
+    down.consume()
+    var prev = listOf(down.position)
+    while (true) {
+        val pressed = awaitPointerEvent().changes.filter { it.pressed }
+        if (pressed.isEmpty()) break
+        val points = pressed.map { it.position }
+        if (points.size == prev.size) {
+            if (points.size == 1) {
+                val move = points[0] - prev[0]
+                if (move != Offset.Zero) {
+                    onPinch(1f, points[0], move)
+                }
+            } else {
+                val (centroid, spread) = centroidAndSpread(points)
+                val (prevCentroid, prevSpread) = centroidAndSpread(prev)
+                val factor = if (prevSpread > 0f) spread / prevSpread else 1f
+                onPinch(factor, centroid, centroid - prevCentroid)
+            }
+        }
+        prev = points
+        pressed.forEach { it.consume() }
     }
 }
 
