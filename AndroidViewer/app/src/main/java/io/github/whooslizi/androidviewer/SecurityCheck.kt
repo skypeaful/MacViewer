@@ -1,7 +1,5 @@
 package io.github.whooslizi.androidviewer
 
-import android.content.ClipData
-import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Bitmap
 import android.net.Uri
@@ -9,16 +7,13 @@ import android.os.Handler
 import android.os.Looper
 import android.util.Base64
 import android.view.ViewGroup
-import android.webkit.ConsoleMessage
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
-import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
-import android.widget.Toast
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -50,6 +45,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.webkit.ScriptHandler
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
+import org.json.JSONArray
 import org.json.JSONTokener
 import java.nio.charset.StandardCharsets
 import java.util.Locale
@@ -149,9 +148,6 @@ fun SecurityCheckDialog(
                     TextButton(onClick = host::reload) {
                         Text(context.getString(R.string.security_check_reload))
                     }
-                    TextButton(onClick = { host.copyDebugInfo(context) }) {
-                        Text("Debug")
-                    }
                     Spacer(Modifier.weight(1f))
                     TextButton(onClick = onDismiss) {
                         Text(context.getString(R.string.security_check_cancel))
@@ -172,7 +168,7 @@ private class SecurityCheckWebViewHost(
 ) {
     val webView = WebView(context)
     private val handler = Handler(Looper.getMainLooper())
-    private val consoleLogs = mutableListOf<String>()
+    private var scriptHandler: ScriptHandler? = null
     private var answerSent = false
     private var destroyed = false
     private var isLoading = true
@@ -186,10 +182,6 @@ private class SecurityCheckWebViewHost(
     }
 
     init {
-        val cookieManager = CookieManager.getInstance()
-        cookieManager.setAcceptCookie(true)
-        cookieManager.setAcceptThirdPartyCookies(webView, true)
-
         webView.layoutParams = ViewGroup.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.MATCH_PARENT,
@@ -202,32 +194,35 @@ private class SecurityCheckWebViewHost(
             cacheMode = WebSettings.LOAD_DEFAULT
             allowFileAccess = false
             allowContentAccess = false
-            javaScriptCanOpenWindowsAutomatically = true
+            javaScriptCanOpenWindowsAutomatically = false
             setSupportMultipleWindows(false)
             mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
             useWideViewPort = true
             loadWithOverviewMode = true
             builtInZoomControls = true
             displayZoomControls = false
-            userAgentString = DESKTOP_USER_AGENT
         }
-        webView.addJavascriptInterface(CaptchaBridge { name, secondArg ->
+
+        webView.addJavascriptInterface(CaptchaBridge { name, argsJson ->
             handler.post {
-                if (name.equals("FromJS_CaptchaCorrect", ignoreCase = true) &&
-                    isTrusted(Uri.parse(webView.url ?: ""))
-                ) {
-                    accept(secondArg)
-                }
+                if (destroyed || answerSent) return@post
+                if (!name.equals("FromJS_CaptchaCorrect", ignoreCase = true)) return@post
+                if (!isTrusted(Uri.parse(webView.url ?: ""))) return@post
+                val token = runCatching {
+                    val arr = JSONArray(argsJson)
+                    if (arr.length() >= 2) arr.optString(1) else arr.optString(0)
+                }.getOrNull().orEmpty()
+                if (token.isNotEmpty()) accept(token)
             }
         }, BRIDGE_NAME)
 
-        webView.webChromeClient = object : WebChromeClient() {
-            override fun onConsoleMessage(consoleMessage: ConsoleMessage): Boolean {
-                val entry = "[${consoleMessage.messageLevel()}] L${consoleMessage.lineNumber()}: ${consoleMessage.message()}"
-                if (consoleLogs.size >= 30) consoleLogs.removeAt(0)
-                consoleLogs.add(entry)
-                return super.onConsoleMessage(consoleMessage)
-            }
+        // Exact Android equivalent of webkit6::UserScript(..., AllFrames, Start)
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+            scriptHandler = WebViewCompat.addDocumentStartJavaScript(
+                webView,
+                BRIDGE_JS,
+                setOf("*"),
+            )
         }
 
         webView.webViewClient = object : WebViewClient() {
@@ -246,7 +241,9 @@ private class SecurityCheckWebViewHost(
                 } else {
                     isLoading = true
                     onLoading(true)
-                    view.evaluateJavascript(EXTERNAL_PROXY_JS, null)
+                    if (scriptHandler == null) {
+                        view.evaluateJavascript(BRIDGE_JS, null)
+                    }
                 }
             }
 
@@ -256,7 +253,6 @@ private class SecurityCheckWebViewHost(
                     onLoading(false)
                     onError("")
                     CookieManager.getInstance().flush()
-                    view.evaluateJavascript(EXTERNAL_PROXY_JS, null)
                     view.evaluateJavascript(FIX_LAYOUT_JS, null)
                     readPage()
                 }
@@ -271,22 +267,21 @@ private class SecurityCheckWebViewHost(
             }
         }
 
-        webView.loadUrl(pageUrl)
+        startFreshSessionAndLoad()
         handler.postDelayed(poll, 1000)
     }
 
-    fun copyDebugInfo(context: Context) {
-        webView.evaluateJavascript(DEBUG_DUMP_JS) { raw ->
-            val domInfo = runCatching { JSONTokener(raw ?: "\"\"").nextValue() as? String }.getOrNull().orEmpty()
-            val report = buildString {
-                appendLine("=== CONSOLE LOGS ===")
-                if (consoleLogs.isEmpty()) appendLine("(none)") else consoleLogs.forEach { appendLine(it) }
-                appendLine("=== SCRIPT & HIDDEN INPUTS ===")
-                appendLine(domInfo)
+    private fun startFreshSessionAndLoad() {
+        val cookieManager = CookieManager.getInstance()
+        cookieManager.setAcceptCookie(true)
+        cookieManager.setAcceptThirdPartyCookies(webView, true)
+        cookieManager.removeAllCookies {
+            handler.post {
+                if (destroyed) return@post
+                cookieManager.flush()
+                webView.clearCache(true)
+                webView.loadUrl(pageUrl)
             }
-            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            clipboard.setPrimaryClip(ClipData.newPlainText("captcha-debug", report))
-            Toast.makeText(context, "Đã copy Script & Log vào Clipboard", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -305,14 +300,15 @@ private class SecurityCheckWebViewHost(
         isLoading = true
         onError("")
         onLoading(true)
-        CookieManager.getInstance().flush()
-        webView.loadUrl(pageUrl)
+        startFreshSessionAndLoad()
     }
 
     fun destroy() {
         if (destroyed) return
         destroyed = true
         handler.removeCallbacks(poll)
+        scriptHandler?.remove()
+        scriptHandler = null
         webView.stopLoading()
         webView.removeJavascriptInterface(BRIDGE_NAME)
         webView.webChromeClient = null
@@ -331,41 +327,46 @@ private class SecurityCheckWebViewHost(
 
     private fun isTrusted(uri: Uri): Boolean {
         val host = uri.host?.lowercase(Locale.ROOT) ?: return false
-        return (uri.scheme.equals("https", true) || uri.scheme.equals("http", true)) &&
-            (host == "ultraviewer.net" || host.endsWith(".ultraviewer.net"))
+        return uri.scheme.equals("https", true) && (host == "ultraviewer.net" || host.endsWith(".ultraviewer.net"))
     }
 
     private class CaptchaBridge(private val deliver: (String, String) -> Unit) {
         @JavascriptInterface
-        fun postMessage(name: String?, secondArgument: String?) {
-            deliver(name.orEmpty(), secondArgument.orEmpty())
+        fun postMessage(name: String?, argsJson: String?) {
+            deliver(name.orEmpty(), argsJson.orEmpty())
         }
     }
 
     private companion object {
         const val BRIDGE_NAME = "avSecurityCheck"
-        const val DESKTOP_USER_AGENT =
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
-        val EXTERNAL_PROXY_JS = """
+        val BRIDGE_JS = """
             (function () {
-                var dispatch = function (name, args) {
+                var post = function (name, args) {
                     try {
-                        var second = args.length >= 2 ? String(args[1]) : (args.length === 1 ? String(args[0]) : '');
-                        window.$BRIDGE_NAME.postMessage(String(name), second);
+                        var list = Array.prototype.map.call(args, function (a) { return a == null ? "" : String(a); });
+                        window.$BRIDGE_NAME.postMessage(String(name), JSON.stringify(list));
                     } catch (e) {}
                 };
-                var handler = function () { dispatch('FromJS_CaptchaCorrect', arguments); };
+                var external = new Proxy({}, {
+                    get: function (_, name) {
+                        if (typeof name !== "string" || name === "then") return undefined;
+                        return function () { post(name, arguments); };
+                    },
+                    has: function () { return true; }
+                });
+                try { Object.defineProperty(window, "external", { value: external, configurable: true }); }
+                catch (e) { try { window.external = external; } catch (e2) {} }
+                try { delete String.prototype.includes; } catch (e) {}
                 try {
-                    if (window.external && typeof window.external === 'object') {
-                        window.external.FromJS_CaptchaCorrect = handler;
-                        window.external.fromJS_CaptchaCorrect = handler;
-                        return;
+                    if (typeof String.prototype.includes !== "undefined") {
+                        Object.defineProperty(String.prototype, "includes", {
+                            value: undefined,
+                            writable: true,
+                            configurable: true
+                        });
                     }
                 } catch (e) {}
-                try {
-                    window.external = { FromJS_CaptchaCorrect: handler, fromJS_CaptchaCorrect: handler };
-                } catch (e2) {}
             })();
         """.trimIndent()
 
@@ -395,18 +396,6 @@ private class SecurityCheckWebViewHost(
                     } catch (e) {}
                 }
                 return '';
-            })();
-        """.trimIndent()
-
-        val DEBUG_DUMP_JS = """
-            (function () {
-                var hiddens = Array.prototype.map.call(document.querySelectorAll('input[type="hidden"]'), function (e) {
-                    return (e.id ? '#' + e.id : '') + '[' + e.name + ']=' + e.value;
-                });
-                var scripts = Array.prototype.map.call(document.querySelectorAll('script'), function (s) {
-                    return s.src ? ('SRC:' + s.src) : s.textContent;
-                });
-                return JSON.stringify({ hiddenInputs: hiddens, scripts: scripts }, null, 2);
             })();
         """.trimIndent()
 
