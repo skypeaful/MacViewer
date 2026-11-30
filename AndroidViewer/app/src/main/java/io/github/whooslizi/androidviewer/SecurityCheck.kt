@@ -5,6 +5,7 @@ import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.util.Base64
+import android.view.ViewGroup
 import android.webkit.JavascriptInterface
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
@@ -18,10 +19,8 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
-
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -137,7 +136,7 @@ fun SecurityCheckDialog(
                         }
                     }
                 }
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = androidx.compose.foundation.layout.Arrangement.End) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                     TextButton(onClick = onDismiss) { Text(context.getString(R.string.security_check_cancel)) }
                 }
             }
@@ -159,7 +158,6 @@ private class SecurityCheckWebViewHost(
     private var destroyed = false
     private var isLoading = true
 
-
     private val poll = object : Runnable {
         override fun run() {
             if (destroyed) return
@@ -174,6 +172,10 @@ private class SecurityCheckWebViewHost(
     }
 
     init {
+        webView.layoutParams = ViewGroup.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.MATCH_PARENT,
+        )
         webView.settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
@@ -181,9 +183,9 @@ private class SecurityCheckWebViewHost(
             allowContentAccess = false
             javaScriptCanOpenWindowsAutomatically = false
             setSupportMultipleWindows(false)
-            mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
-            useWideViewPort = true
-            loadWithOverviewMode = true
+            mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+            useWideViewPort = false
+            loadWithOverviewMode = false
             builtInZoomControls = true
             displayZoomControls = false
         }
@@ -202,48 +204,45 @@ private class SecurityCheckWebViewHost(
             }
 
             override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
-    if (!isTrusted(Uri.parse(url))) {
-        isLoading = false
-        onError(errorText)
-        view.stopLoading()
-    } else {
-        isLoading = true
-        onLoading(true)
-    }
-}
-
+                if (!isTrusted(Uri.parse(url))) {
+                    isLoading = false
+                    onError(errorText)
+                    view.stopLoading()
+                } else {
+                    isLoading = true
+                    onLoading(true)
+                }
+            }
 
             override fun onPageFinished(view: WebView, url: String) {
-    if (isTrusted(Uri.parse(url))) {
-        isLoading = false
-        onLoading(false)
-        onError("")
-    }
-}
-
+                if (isTrusted(Uri.parse(url))) {
+                    isLoading = false
+                    onLoading(false)
+                    onError("")
+                    view.evaluateJavascript(FIX_LAYOUT_JS, null)
+                }
+            }
 
             override fun onReceivedError(view: WebView, request: WebResourceRequest, error: android.webkit.WebResourceError) {
-    if (request.isForMainFrame) {
-        isLoading = false
-        onLoading(false)
-        onError(errorText)
-    }
-}
-
+                if (request.isForMainFrame) {
+                    isLoading = false
+                    onLoading(false)
+                    onError(errorText)
+                }
+            }
         }
         webView.loadUrl(pageUrl)
         handler.postDelayed(poll, 1500)
     }
 
     fun reload() {
-    if (destroyed) return
-    answerSent = false
-    isLoading = true
-    onError("")
-    onLoading(true)
-    webView.reload()
-}
-
+        if (destroyed) return
+        answerSent = false
+        isLoading = true
+        onError("")
+        onLoading(true)
+        webView.reload()
+    }
 
     fun destroy() {
         if (destroyed) return
@@ -291,6 +290,23 @@ private class SecurityCheckWebViewHost(
                 var end = answer.indexOf('||');
                 if (end >= 0) answer = answer.substring(0, end);
                 return answer.trim();
+            })();
+        """.trimIndent()
+
+        val FIX_LAYOUT_JS = """
+            (function () {
+                var style = document.getElementById('av-fix-layout');
+                if (!style) {
+                    style = document.createElement('style');
+                    style.id = 'av-fix-layout';
+                    style.textContent =
+                        'html, body { margin: 0 !important; padding: 12px 8px !important; height: auto !important; min-height: 0 !important; display: block !important; overflow: auto !important; } ' +
+                        'body > * { position: static !important; top: auto !important; left: auto !important; transform: none !important; margin-top: 8px !important; max-width: 100% !important; } ' +
+                        'img { max-width: 100% !important; height: auto !important; display: block !important; margin: 8px auto !important; }';
+                    document.head.appendChild(style);
+                }
+                window.scrollTo(0, 0);
+                setTimeout(function () { window.scrollTo(0, 0); }, 150);
             })();
         """.trimIndent()
     }
