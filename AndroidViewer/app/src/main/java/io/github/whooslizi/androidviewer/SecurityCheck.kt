@@ -172,7 +172,7 @@ private class SecurityCheckWebViewHost(
         override fun run() {
             if (destroyed) return
             readPage()
-            handler.postDelayed(this, 1500)
+            handler.postDelayed(this, 1000)
         }
     }
 
@@ -209,7 +209,6 @@ private class SecurityCheckWebViewHost(
 
         webView.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
-                // The official page may embed an HTTPS challenge provider in an iframe.
                 if (!request.isForMainFrame && request.url.scheme.equals("https", true)) return false
                 if (isTrusted(request.url)) return false
                 if (request.isForMainFrame) onError(errorText)
@@ -250,7 +249,7 @@ private class SecurityCheckWebViewHost(
         }
 
         startFreshSessionAndLoad()
-        handler.postDelayed(poll, 1500)
+        handler.postDelayed(poll, 1000)
     }
 
     private fun startFreshSessionAndLoad() {
@@ -320,37 +319,52 @@ private class SecurityCheckWebViewHost(
 
         val EXTERNAL_PROXY_JS = """
             (function () {
-                if (window.__avExternalInstalled) return;
-                window.__avExternalInstalled = true;
-                var external = new Proxy({}, {
-                    get: function (target, name) {
-                        if (typeof name !== 'string' || name === 'then') return undefined;
-                        return function () {
-                            try {
-                                var second = arguments.length >= 2 ? String(arguments[1]) : (arguments.length === 1 ? String(arguments[0]) : '');
-                                window.$BRIDGE_NAME.postMessage(String(name), second);
-                            } catch (e) {}
-                        };
+                var dispatch = function (name, args) {
+                    try {
+                        var second = args.length >= 2 ? String(args[1]) : (args.length === 1 ? String(args[0]) : '');
+                        window.$BRIDGE_NAME.postMessage(String(name), second);
+                    } catch (e) {}
+                };
+                var handler = function () { dispatch('FromJS_CaptchaCorrect', arguments); };
+                try {
+                    if (window.external && typeof window.external === 'object') {
+                        window.external.FromJS_CaptchaCorrect = handler;
+                        window.external.fromJS_CaptchaCorrect = handler;
+                        return;
                     }
-                });
-                try { Object.defineProperty(window, 'external', { value: external, configurable: true }); }
-                catch (e) { try { window.external = external; } catch (e2) {} }
+                } catch (e) {}
+                try {
+                    window.external = { FromJS_CaptchaCorrect: handler, fromJS_CaptchaCorrect: handler };
+                } catch (e2) {}
             })();
         """.trimIndent()
 
         val EXTRACT_ANSWER_JS = """
             (function () {
-                var html = document.documentElement ? document.documentElement.outerHTML : '';
-                var marker = '//captcha_correct::';
-                var at = html.indexOf(marker);
-                if (at < 0) return '';
-                var rest = html.substring(at + marker.length);
-                var split = rest.indexOf('::');
-                if (split < 0) return '';
-                var answer = rest.substring(split + 2);
-                var end = answer.indexOf('||');
-                if (end >= 0) answer = answer.substring(0, end);
-                return answer.trim();
+                function extractFromDoc(doc) {
+                    if (!doc || !doc.documentElement) return '';
+                    var html = doc.documentElement.outerHTML || '';
+                    var marker = '//captcha_correct::';
+                    var at = html.indexOf(marker);
+                    if (at < 0) return '';
+                    var rest = html.substring(at + marker.length);
+                    var split = rest.indexOf('::');
+                    if (split < 0) return '';
+                    var answer = rest.substring(split + 2);
+                    var end = answer.indexOf('||');
+                    if (end >= 0) answer = answer.substring(0, end);
+                    return answer.trim();
+                }
+                var ans = extractFromDoc(document);
+                if (ans) return ans;
+                var frames = document.querySelectorAll('iframe');
+                for (var i = 0; i < frames.length; i++) {
+                    try {
+                        ans = extractFromDoc(frames[i].contentDocument);
+                        if (ans) return ans;
+                    } catch (e) {}
+                }
+                return '';
             })();
         """.trimIndent()
 
