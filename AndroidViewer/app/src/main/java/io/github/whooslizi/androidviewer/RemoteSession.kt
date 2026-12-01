@@ -87,6 +87,7 @@ class RemoteSession(
     private var freed = false
 
     fun start() {
+        SessionKeepAliveService.start(app, status)
         thread(name = "uv-events", isDaemon = true) {
             // Sound plays on this thread: it may call the core for as long as the handle lives.
             var track: AudioTrack? = null
@@ -115,6 +116,7 @@ class RemoteSession(
                     is SessionEvent.Closed -> {
                         track?.release()
                         main.post {
+                            SessionKeepAliveService.stop(app)
                             freed = true
                             Native.free(handle)
                             transfers.forEach { it.file.parentFile?.deleteRecursively() }
@@ -154,6 +156,7 @@ class RemoteSession(
                 if (event.monitors.isNotEmpty()) monitors = event.monitors
                 if (monitor >= monitors.size) monitor = -1
                 status = text.getString(R.string.connected_size, event.width, event.height)
+                SessionKeepAliveService.start(app, status)
                 copyFrame()
                 if (!connectedOnce) {
                     connectedOnce = true
