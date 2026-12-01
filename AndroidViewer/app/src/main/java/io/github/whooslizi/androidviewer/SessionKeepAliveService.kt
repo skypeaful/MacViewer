@@ -10,17 +10,21 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 
 /**
- * Keeps the process active while a remote session is open so Android does not
- * freeze background threads or abort the TCP socket (os error 103).
+ * Keeps the process and CPU active while a remote session is open so Android
+ * does not freeze background threads or abort the TCP socket (os error 103).
  */
 class SessionKeepAliveService : Service() {
+
+    private var wakeLock: PowerManager.WakeLock? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         ensureChannel()
+        acquireWakeLock()
         val statusText = intent?.getStringExtra(EXTRA_STATUS)
             ?.takeIf { it.isNotBlank() }
             ?: getString(R.string.connecting)
@@ -36,12 +40,14 @@ class SessionKeepAliveService : Service() {
                 startForeground(NOTIFICATION_ID, notification)
             }
         }.onFailure {
+            releaseWakeLock()
             stopSelf()
         }
         return START_NOT_STICKY
     }
 
     override fun onDestroy() {
+        releaseWakeLock()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             stopForeground(STOP_FOREGROUND_REMOVE)
         } else {
@@ -49,6 +55,22 @@ class SessionKeepAliveService : Service() {
             stopForeground(true)
         }
         super.onDestroy()
+    }
+
+    private fun acquireWakeLock() {
+        if (wakeLock?.isHeld == true) return
+        val pm = getSystemService(PowerManager::class.java) ?: return
+        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "AndroidViewer:SessionKeepAlive").apply {
+            setReferenceCounted(false)
+            acquire()
+        }
+    }
+
+    private fun releaseWakeLock() {
+        runCatching {
+            if (wakeLock?.isHeld == true) wakeLock?.release()
+        }
+        wakeLock = null
     }
 
     private fun ensureChannel() {
