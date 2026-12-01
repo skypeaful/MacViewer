@@ -36,6 +36,7 @@ suspend fun PointerInputScope.remoteTouchGestures(
     isZoomed: () -> Boolean,
     trackpad: () -> Boolean,
     panMode: () -> Boolean = { false },
+    onTap: () -> Unit = {},
 ) {
     var lastTap = 0L
     var lastTapTouch = Offset.Zero
@@ -54,7 +55,10 @@ suspend fun PointerInputScope.remoteTouchGestures(
             val start = cursor ?: session.pointer?.let { Offset(it.x.toFloat(), it.y.toFloat()) } ?: t.view.center.toOffset()
             val tapThenDrag = down.uptimeMillis - lastTap < viewConfiguration.doubleTapTimeoutMillis
             cursor = trackpadGesture(session, gesture, down, t, start, tapThenDrag)
-            if (gesture == Gesture.Tap) lastTap = down.uptimeMillis
+            if (gesture == Gesture.Tap) {
+                lastTap = down.uptimeMillis
+                onTap()
+            }
             return@awaitEachGesture
         }
         when (gesture) {
@@ -64,6 +68,7 @@ suspend fun PointerInputScope.remoteTouchGestures(
                     (down.position - lastTapTouch).getDistance() < viewConfiguration.touchSlop * DOUBLE_TAP_SLOP
                 val spot = if (again) lastTapAt else toCanvas(down.position)
                 session.click(0, spot.x, spot.y)
+                onTap()
                 lastTap = down.uptimeMillis
                 lastTapTouch = down.position
                 lastTapAt = spot
