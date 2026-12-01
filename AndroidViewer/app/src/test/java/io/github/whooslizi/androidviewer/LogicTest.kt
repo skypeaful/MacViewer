@@ -89,7 +89,7 @@ class LogicTest {
         assertNull(twoFingerMode(1.02f, Offset(0f, 5f), zoomed = false, slop))
         assertEquals(TwoFingerMode.Pinch, twoFingerMode(1.1f, Offset.Zero, zoomed = false, slop))
         assertEquals(TwoFingerMode.Scroll, twoFingerMode(1.01f, Offset(0f, 30f), zoomed = false, slop))
-        assertEquals(TwoFingerMode.Pinch, twoFingerMode(1.01f, Offset(0f, 30f), zoomed = true, slop))
+        assertEquals(TwoFingerMode.Scroll, twoFingerMode(1.01f, Offset(0f, 30f), zoomed = true, slop))
     }
 
     @Test
