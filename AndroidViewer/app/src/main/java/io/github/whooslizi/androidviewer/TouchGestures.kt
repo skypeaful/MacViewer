@@ -24,7 +24,8 @@ private const val DOUBLE_TAP_SLOP = 3
 /**
  * Tap = left click (a quick second tap reuses the first spot, so Windows sees
  * a double-click), long press = right click, one-finger drag = left drag.
- * Two fingers pinch-zoom and pan; when not zoomed they scroll the wheel.
+ * Two fingers pinch-zoom when spread changes, and scroll the wheel when dragged
+ * together (even when zoomed).
  * In [trackpad] mode one finger moves the pointer instead (see [trackpadGesture]).
  * In [panMode] all remote mouse input is disabled; 1 finger pans freely in any
  * direction and 2 fingers pinch-zoom/pan.
@@ -190,11 +191,12 @@ enum class TwoFingerMode { Pinch, Scroll }
 
 /**
  * Decides once per gesture what two fingers do, from the spread change and
- * travel so far; null while undecided. When zoomed, moving pans (a pinch).
+ * travel so far; null while undecided. Parallel two-finger drag always scrolls,
+ * even when zoomed (use panMode for viewport panning).
  */
 fun twoFingerMode(spreadRatio: Float, travel: Offset, zoomed: Boolean, slop: Float): TwoFingerMode? = when {
     abs(spreadRatio - 1f) > PINCH_THRESHOLD -> TwoFingerMode.Pinch
-    travel.getDistance() > slop -> if (zoomed) TwoFingerMode.Pinch else TwoFingerMode.Scroll
+    travel.getDistance() > slop -> TwoFingerMode.Scroll
     else -> null
 }
 
@@ -220,8 +222,12 @@ private suspend fun AwaitPointerEventScope.twoFingers(
             if (mode == null) {
                 if (startSpread == 0f) startSpread = prevSpread
                 travel += move
-                mode = twoFingerMode(if (startSpread > 0f) spread / startSpread else 1f, travel, isZoomed(),
-                                     viewConfiguration.touchSlop)
+                mode = twoFingerMode(
+                    if (startSpread > 0f) spread / startSpread else 1f,
+                    travel,
+                    isZoomed(),
+                    viewConfiguration.touchSlop,
+                )
             }
             when (mode) {
                 TwoFingerMode.Pinch -> onPinch(if (prevSpread > 0f) spread / prevSpread else 1f, centroid, move)
