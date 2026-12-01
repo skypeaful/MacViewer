@@ -1,5 +1,6 @@
 package io.github.whooslizi.androidviewer
 
+import android.graphics.Bitmap
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -46,6 +47,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 @Composable
@@ -58,6 +60,7 @@ fun ViewerScreen(session: RemoteSession) {
     var showPointer by rememberSaveable { mutableStateOf(true) }
     var trackpad by rememberSaveable { mutableStateOf(false) }
     var panMode by rememberSaveable { mutableStateOf(false) }
+    var lastTapMs by remember { mutableStateOf(0L) }
     val pickFile = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         uri?.let(session::sendFile)
     }
@@ -71,6 +74,16 @@ fun ViewerScreen(session: RemoteSession) {
     LaunchedEffect(session.monitor) {
         zoom = 1f
         pan = Offset.Zero
+    }
+    LaunchedEffect(lastTapMs, session.pointer) {
+        if (lastTapMs == 0L || keyboard) return@LaunchedEffect
+        val elapsed = System.currentTimeMillis() - lastTapMs
+        if (elapsed > 600L) return@LaunchedEffect
+        val p = session.pointer ?: return@LaunchedEffect
+        if (isTextCursor(p.bitmap, p.hotX, p.hotY)) {
+            keyboard = true
+            lastTapMs = 0L
+        }
     }
 
     Column(Modifier.fillMaxSize().background(Color.Black).safeDrawingPadding().imePadding()) {
@@ -134,6 +147,7 @@ fun ViewerScreen(session: RemoteSession) {
                     isZoomed = { zoom > 1f },
                     trackpad = { currentTrackpad },
                     panMode = { currentPanMode },
+                    onTap = { lastTapMs = System.currentTimeMillis() },
                 )
             },
         ) {
@@ -188,4 +202,41 @@ private fun ToolbarSymbolButton(
     ) {
         Text(symbol, Modifier.clearAndSetSemantics {}, fontSize = 20.sp)
     }
+}
+
+private fun isTextCursor(bitmap: Bitmap, hotX: Int, hotY: Int): Boolean {
+    val w = bitmap.width
+    val h = bitmap.height
+    if (w <= 0 || h <= 0) return false
+
+    var minX = w
+    var maxX = -1
+    var minY = h
+    var maxY = -1
+    for (y in 0 until h) {
+        for (x in 0 until w) {
+            if ((bitmap.getPixel(x, y) ushr 24) > 64) {
+                if (x < minX) minX = x
+                if (x > maxX) maxX = x
+                if (y < minY) minY = y
+                if (y > maxY) maxY = y
+            }
+        }
+    }
+    if (maxX < minX || maxY < minY) return false
+
+    val boxW = maxX - minX + 1
+    val boxH = maxY - minY + 1
+    if (boxH < 10 || boxW > (boxH * 0.65f)) return false
+
+    val centerX = (minX + maxX) / 2f
+    val centerY = (minY + maxY) / 2f
+    if (abs(hotX - centerX) > boxW * 0.4f || abs(hotY - centerY) > boxH * 0.4f) return false
+
+    val midY = (minY + maxY) / 2
+    var midOpaque = 0
+    for (x in minX..maxX) {
+        if ((bitmap.getPixel(x, midY) ushr 24) > 64) midOpaque++
+    }
+    return midOpaque in 1..maxOf(4, (boxW * 0.45f).toInt())
 }
